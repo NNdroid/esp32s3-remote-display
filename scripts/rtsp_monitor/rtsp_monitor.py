@@ -621,6 +621,25 @@ DETECT_EVERY_N_FRAMES = getenv_int("DETECT_EVERY_N_FRAMES", 2, minimum=1)
 # Continuous AI person detection (S905X3 / ncnn)
 # ============================================================
 AI_ENABLED = getenv_bool("AI_ENABLED", True)
+# Model backend:
+#   "nanodet" = built-in ncnn.model_zoo NanoDet-m (default, zero extra files)
+#   "yolo11"  = custom Ultralytics YOLO11n/YOLOv8n exported to ncnn (.param/.bin)
+#               Export on PC: yolo export model=yolo11n.pt format=ncnn imgsz=416
+AI_MODEL_TYPE = os.getenv("AI_MODEL_TYPE", "nanodet").strip().lower()
+AI_MODEL_PARAM = os.getenv(
+    "AI_MODEL_PARAM",
+    str(SCRIPT_DIR / "models" / "model.ncnn.param"),
+).strip()
+AI_MODEL_BIN = os.getenv(
+    "AI_MODEL_BIN",
+    str(SCRIPT_DIR / "models" / "model.ncnn.bin"),
+).strip()
+# Leave empty to auto-detect from ncnn net.input_names()/output_names() or .param
+AI_MODEL_INPUT = os.getenv("AI_MODEL_INPUT", "").strip()
+AI_MODEL_OUTPUT = os.getenv("AI_MODEL_OUTPUT", "").strip()
+# ARMv8.2 hardware acceleration on S905X3 (fphp/asimdhp -> FP16, asimddp -> INT8)
+AI_FP16 = getenv_bool("AI_FP16", True)
+AI_INT8 = getenv_bool("AI_INT8", False)
 AI_BACKEND = os.getenv("AI_BACKEND", "compare").strip().lower()
 AI_MODEL_TARGET_SIZE = getenv_int("AI_MODEL_TARGET_SIZE", 320, minimum=32)
 # Separate general-object display confidence from person/event confidence.
@@ -650,6 +669,12 @@ AI_RESULT_TTL = getenv_float("AI_RESULT_TTL", 2.0, minimum=0.1)
 # Cap inference independently from video output. Latest-frame queue means no backlog.
 AI_SUBMIT_FPS = getenv_float("AI_SUBMIT_FPS", 5.0, minimum=0.5)
 AI_SUBMIT_INTERVAL = 1.0 / AI_SUBMIT_FPS
+# Optional 3-frame motion gate to save CPU/heat on fanless boxes (HK1 Box).
+# When enabled, AI runs at AI_SUBMIT_FPS while motion or an event is active,
+# and drops to AI_IDLE_SUBMIT_FPS heartbeat when static (0 = pause while idle).
+AI_MOTION_GATE = getenv_bool("AI_MOTION_GATE", False)
+AI_IDLE_SUBMIT_FPS = getenv_float("AI_IDLE_SUBMIT_FPS", 0.5, minimum=0.0)
+AI_MOTION_GATE_HOLD_S = getenv_float("AI_MOTION_GATE_HOLD_S", 2.0, minimum=0.0)
 AI_MAX_DETECTIONS = getenv_int("AI_MAX_DETECTIONS", 8, minimum=1)
 AI_VULKAN_ICD = os.getenv(
     "AI_VULKAN_ICD",
@@ -3424,11 +3449,333 @@ class PersonTemporalFilter:
                 and t["history"][-1] == 1]
 
 
+@dataclass
+class _DetRect:
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+@dataclass
+class _DetObject:
+    label: int
+    prob: float
+    rect: _DetRect
+
+
+def _parse_ncnn_param_blobs(param_path: str) -> tuple:
+    """Fallback input/output blob name extraction from an ncnn .param file."""
+    input_name = ""
+    last_output = ""
+    try:
+        lines = Path(param_path).read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return input_name, last_output
+    for line in lines[2:]:
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        layer_type = parts[0]
+        try:
+            in_cnt = int(parts[2])
+            out_cnt = int(parts[3])
+        except ValueError:
+            continue
+        blob_start = 4
+        out_start = blob_start + in_cnt
+        if out_cnt > 0 and len(parts) >= out_start + out_cnt:
+            if layer_type == "Input" and not input_name:
+                input_name = parts[out_start]
+            last_output = parts[out_start]
+    return input_name, last_output
+
+
+def _detect_yolo_imgsz(param_path: Path) -> Optional[int]:
+    """
+    Infer exported square imgsz from sibling metadata.yaml or the
+    pnnx_fold_anchor_points MemoryData count in model.ncnn.param.
+    """
+    meta = param_path.with_name("metadata.yaml")
+    if meta.is_file():
+        try:
+            text = meta.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"(?m)^imgsz:\s*\n\s*-\s*(\d+)\s*\n\s*-\s*(\d+)", text)
+            if m and m.group(1) == m.group(2):
+                return int(m.group(1))
+        except Exception:
+            pass
+    try:
+        text = param_path.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"MemoryData\s+\S*anchor_points\S*\s+\d+\s+\d+\s+\S+\s+0=(\d+)", text)
+        if m:
+            anchors = int(m.group(1))
+            if anchors > 0 and anchors % 21 == 0:
+                grid = round((anchors / 21.0) ** 0.5)
+                if 21 * grid * grid == anchors:
+                    return grid * 32
+    except Exception:
+        pass
+    return None
+
+
+class YOLO11NcnnDetector:
+    """
+    Ultralytics YOLO11 / YOLOv8 ncnn detector using raw ncnn.Net().
+
+    Expects PNNX/ncnn export from:
+        yolo export model=yolo11n.pt format=ncnn imgsz=416
+    Enables ARMv8.2 FP16 (fphp/asimdhp) and optional INT8 (asimddp) flags on
+    CPU/NEON, letterbox-pads to target_size, and outputs _DetObject instances
+    compatible with PersonAIWorker._infer().
+    """
+
+    def __init__(
+        self,
+        ncnn_mod,
+        param_path: str,
+        bin_path: str,
+        target_size: int = 416,
+        prob_threshold: float = 0.30,
+        nms_threshold: float = 0.30,
+        num_threads: int = 2,
+        use_gpu: bool = False,
+        use_fp16: bool = True,
+        use_int8: bool = False,
+        input_name: str = "",
+        output_name: str = "",
+    ):
+        param_file = Path(param_path)
+        bin_file = Path(bin_path)
+        if not param_file.is_file() or not bin_file.is_file():
+            raise RuntimeError(
+                f"YOLO11 ncnn model files not found: param={param_file} bin={bin_file}. "
+                "Export with: yolo export model=yolo11n.pt format=ncnn imgsz=416 "
+                "and place model.ncnn.param + model.ncnn.bin in that location."
+            )
+
+        self.ncnn = ncnn_mod
+        self.target_size = int(target_size)
+        detected_imgsz = _detect_yolo_imgsz(param_file)
+        if detected_imgsz is not None and detected_imgsz != self.target_size:
+            log(
+                f"[AI] WARNING: AI_MODEL_TARGET_SIZE={self.target_size} does not "
+                f"match exported YOLO11 model imgsz={detected_imgsz} "
+                f"({param_file.name}); auto-switching to {detected_imgsz} to "
+                f"prevent anchor-point mismatch garbage"
+            )
+            self.target_size = detected_imgsz
+        self.prob_threshold = float(prob_threshold)
+        self.nms_threshold = float(nms_threshold)
+        self.last_raw_summary = []
+        self.last_raw_max = 0.0
+
+        net = ncnn_mod.Net()
+        opt = net.opt
+        opt.num_threads = int(num_threads)
+        opt.use_vulkan_compute = bool(use_gpu)
+        if not use_gpu:
+            if use_fp16:
+                for attr in (
+                    "use_fp16_packed",
+                    "use_fp16_storage",
+                    "use_fp16_arithmetic",
+                ):
+                    if hasattr(opt, attr):
+                        setattr(opt, attr, True)
+            if use_int8 and hasattr(opt, "use_int8_inference"):
+                opt.use_int8_inference = True
+
+        rc_p = net.load_param(str(param_file))
+        rc_b = net.load_model(str(bin_file))
+        if rc_p != 0 or rc_b != 0:
+            raise RuntimeError(
+                f"Failed to load ncnn model (param rc={rc_p}, bin rc={rc_b}): "
+                f"{param_file} / {bin_file}"
+            )
+        self.net = net
+
+        in_names = []
+        out_names = []
+        try:
+            in_names = list(net.input_names())
+            out_names = list(net.output_names())
+        except Exception:
+            pass
+        fallback_in, fallback_out = _parse_ncnn_param_blobs(str(param_file))
+        self.input_name = input_name or (in_names[0] if in_names else fallback_in) or "in0"
+        self.output_name = output_name or (out_names[-1] if out_names else fallback_out) or "out0"
+        self._diag_logged = False
+        log(
+            f"[AI] YOLO11 files: param={param_file} ({param_file.stat().st_size}B) "
+            f"bin={bin_file} ({bin_file.stat().st_size}B) "
+            f"in_names={in_names} out_names={out_names}"
+        )
+
+    def _letterbox(self, frame: np.ndarray) -> tuple:
+        orig_h, orig_w = frame.shape[:2]
+        size = self.target_size
+        scale = min(size / float(orig_w), size / float(orig_h))
+        new_w = max(1, int(round(orig_w * scale)))
+        new_h = max(1, int(round(orig_h * scale)))
+        pad_w = size - new_w
+        pad_h = size - new_h
+        left = pad_w // 2
+        right = pad_w - left
+        top = pad_h // 2
+        bottom = pad_h - top
+        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        padded = cv2.copyMakeBorder(
+            resized, top, bottom, left, right,
+            cv2.BORDER_CONSTANT, value=(114, 114, 114),
+        )
+        return padded, scale, left, top, orig_w, orig_h
+
+    def _decode_predictions(
+        self,
+        raw: np.ndarray,
+        scale: float,
+        left: int,
+        top: int,
+        orig_w: int,
+        orig_h: int,
+    ) -> list:
+        arr = np.asarray(raw, dtype=np.float32)
+        while arr.ndim > 2 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.ndim != 2:
+            raise RuntimeError(f"unexpected YOLO11 output shape: {arr.shape}")
+
+        # Standard Ultralytics export is (4 + num_classes, num_anchors), e.g.
+        # (84, 3549) at 416, (84, 2100) at 320, or (5, 3549) for 1-class model.
+        if arr.shape[0] <= 256 and arr.shape[1] > arr.shape[0]:
+            pred = arr.T
+        else:
+            pred = arr
+        if pred.shape[1] < 5:
+            raise RuntimeError(f"unexpected YOLO11 channel count: {pred.shape}")
+
+        boxes_xywh = pred[:, :4]
+        scores_mat = pred[:, 4:]
+        if not self._diag_logged:
+            self._diag_logged = True
+            log(
+                f"[AI-DIAG] raw_shape={tuple(raw.shape)} pred_shape={tuple(pred.shape)} "
+                f"boxes_min={float(np.nanmin(boxes_xywh)):.3f} boxes_max={float(np.nanmax(boxes_xywh)):.3f} "
+                f"scores_min={float(np.nanmin(scores_mat)):.3f} scores_max={float(np.nanmax(scores_mat)):.3f} "
+                f"nan_count={int(np.isnan(arr).sum())} inf_count={int(np.isinf(arr).sum())}"
+            )
+        scores_mat = np.where(np.isfinite(scores_mat), scores_mat, 0.0)
+        class_ids = np.argmax(scores_mat, axis=1)
+        confs = scores_mat[np.arange(pred.shape[0]), class_ids]
+
+        if confs.size:
+            top_k = min(5, confs.size)
+            top_idx = np.argpartition(confs, -top_k)[-top_k:]
+            top_idx = top_idx[np.argsort(confs[top_idx])[::-1]]
+            self.last_raw_max = float(confs[top_idx[0]])
+            self.last_raw_summary = [
+                (int(class_ids[i]), float(confs[i])) for i in top_idx
+            ]
+        else:
+            self.last_raw_max = 0.0
+            self.last_raw_summary = []
+
+        mask = (confs >= self.prob_threshold) & np.all(np.isfinite(boxes_xywh), axis=1)
+        if not np.any(mask):
+            return []
+
+        boxes_f = boxes_xywh[mask]
+        confs_f = confs[mask]
+        classes_f = class_ids[mask]
+
+        # Cap NMS input to top-200 candidates so a bad/saturated model export
+        # cannot stall the AI thread or blow up CPU during NMS.
+        if confs_f.size > 200:
+            keep_top = np.argpartition(confs_f, -200)[-200:]
+            boxes_f = boxes_f[keep_top]
+            confs_f = confs_f[keep_top]
+            classes_f = classes_f[keep_top]
+
+        cx = boxes_f[:, 0]
+        cy = boxes_f[:, 1]
+        bw = boxes_f[:, 2]
+        bh = boxes_f[:, 3]
+        x1 = np.clip((cx - bw * 0.5 - left) / scale, 0.0, float(orig_w - 1))
+        y1 = np.clip((cy - bh * 0.5 - top) / scale, 0.0, float(orig_h - 1))
+        x2 = np.clip((cx + bw * 0.5 - left) / scale, 0.0, float(orig_w))
+        y2 = np.clip((cy + bh * 0.5 - top) / scale, 0.0, float(orig_h))
+        w = np.maximum(0.0, x2 - x1)
+        h = np.maximum(0.0, y2 - y1)
+
+        nms_boxes = np.stack([x1, y1, w, h], axis=1).tolist()
+        nms_scores = confs_f.tolist()
+        nms_classes = classes_f.astype(int).tolist()
+
+        if hasattr(cv2.dnn, "NMSBoxesBatched"):
+            indices = cv2.dnn.NMSBoxesBatched(
+                nms_boxes, nms_scores, nms_classes,
+                self.prob_threshold, self.nms_threshold,
+            )
+            keep = list(np.asarray(indices).reshape(-1)) if len(indices) else []
+        else:
+            keep = []
+            for cls_id in set(nms_classes):
+                cls_idx = [i for i, c in enumerate(nms_classes) if c == cls_id]
+                sub_boxes = [nms_boxes[i] for i in cls_idx]
+                sub_scores = [nms_scores[i] for i in cls_idx]
+                res = cv2.dnn.NMSBoxes(
+                    sub_boxes, sub_scores,
+                    self.prob_threshold, self.nms_threshold,
+                )
+                if len(res):
+                    for j in np.asarray(res).reshape(-1):
+                        keep.append(cls_idx[int(j)])
+
+        out = []
+        for idx in keep:
+            bx, by, bw_i, bh_i = nms_boxes[idx]
+            if bw_i <= 0.0 or bh_i <= 0.0:
+                continue
+            out.append(_DetObject(
+                label=nms_classes[idx],
+                prob=float(nms_scores[idx]),
+                rect=_DetRect(float(bx), float(by), float(bw_i), float(bh_i)),
+            ))
+        out.sort(key=lambda obj: obj.prob, reverse=True)
+        return out
+
+    def __call__(self, frame: np.ndarray) -> list:
+        padded, scale, left, top, orig_w, orig_h = self._letterbox(frame)
+        padded = np.ascontiguousarray(padded, dtype=np.uint8)
+        mat_in = self.ncnn.Mat.from_pixels(
+            padded,
+            self.ncnn.Mat.PixelType.PIXEL_BGR2RGB,
+            self.target_size,
+            self.target_size,
+        )
+        mat_in.substract_mean_normalize(
+            [0.0, 0.0, 0.0],
+            [1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0],
+        )
+        ex = self.net.create_extractor()
+        ex.input(self.input_name, mat_in)
+        ret, mat_out = ex.extract(self.output_name)
+        if ret != 0:
+            raise RuntimeError(
+                f"ncnn extract({self.output_name!r}) failed with rc={ret}"
+            )
+        return self._decode_predictions(
+            np.array(mat_out), scale, left, top, orig_w, orig_h
+        )
+
+
 class PersonAIWorker:
     """
-    Latest-frame asynchronous NanoDet worker.
-    Runs official ncnn.model_zoo NanoDet on CPU/NEON and Vulkan, benchmarks
-    both backends at startup, then selects the lower median latency.
+    Latest-frame asynchronous AI detector worker.
+    Supports built-in ncnn.model_zoo NanoDet and custom Ultralytics YOLO11/YOLOv8
+    ncnn exports (with ARMv8.2 FP16/INT8 options). Benchmarks NEON and Vulkan
+    at startup when AI_BACKEND=compare, then selects the lower median latency.
     """
 
     def __init__(self, width, height):
@@ -3448,9 +3795,17 @@ class PersonAIWorker:
                 pass
             os.environ["XDG_RUNTIME_DIR"] = runtime_dir
 
+        if AI_MODEL_TYPE not in ("nanodet", "yolo11", "yolov8", "yolo"):
+            raise RuntimeError(
+                f"AI_MODEL_TYPE={AI_MODEL_TYPE!r} invalid; expected nanodet or yolo11"
+            )
+        self.model_type = "yolo11" if AI_MODEL_TYPE in ("yolo11", "yolov8", "yolo") else "nanodet"
+
         try:
             import ncnn
-            from ncnn.model_zoo.nanodet import NanoDet
+            NanoDet = None
+            if self.model_type == "nanodet":
+                from ncnn.model_zoo.nanodet import NanoDet
         except Exception as exc:
             raise RuntimeError(
                 "AI_ENABLED=1 but ncnn Python bindings/model_zoo are unavailable. "
@@ -3506,6 +3861,12 @@ class PersonAIWorker:
         elif AI_BACKEND in ("compare", "vulkan"):
             log("[AI] ncnn reports no Vulkan device; Vulkan backend unavailable")
 
+        if AI_MODEL_TYPE in ("yolo11", "yolov8", "yolo") and AI_BACKEND == "compare":
+            log(
+                "[AI] WARNING: AI_BACKEND=compare will benchmark experimental "
+                "Vulkan/PanVK; if the process restarts right after "
+                "'[AI-RAW] backend=vulkan', set AI_BACKEND=neon in .env"
+            )
         if AI_BACKEND == "neon":
             self.selected_backend = "neon"
         elif AI_BACKEND == "vulkan":
@@ -3526,6 +3887,31 @@ class PersonAIWorker:
         self.thread.start()
 
     def _load_model(self, backend, use_gpu):
+        if self.model_type == "yolo11":
+            detector = YOLO11NcnnDetector(
+                ncnn_mod=self.ncnn,
+                param_path=AI_MODEL_PARAM,
+                bin_path=AI_MODEL_BIN,
+                target_size=AI_MODEL_TARGET_SIZE,
+                prob_threshold=AI_DETECTION_THRESHOLD,
+                nms_threshold=AI_NMS_THRESHOLD,
+                num_threads=AI_CPU_THREADS,
+                use_gpu=use_gpu,
+                use_fp16=AI_FP16,
+                use_int8=AI_INT8,
+                input_name=AI_MODEL_INPUT,
+                output_name=AI_MODEL_OUTPUT,
+            )
+            self.models[backend] = detector
+            log(
+                f"[AI] YOLO11 ncnn model loaded: backend={backend}, "
+                f"target={detector.target_size}, threads={AI_CPU_THREADS}, "
+                f"fp16={AI_FP16}, int8={AI_INT8}, "
+                f"in={detector.input_name}, out={detector.output_name}, "
+                f"display_threshold={AI_DETECTION_THRESHOLD:.2f}"
+            )
+            return
+
         detector = self.NanoDet(
             target_size=AI_MODEL_TARGET_SIZE,
             prob_threshold=min(AI_MODEL_PROB_THRESHOLD, AI_DETECTION_THRESHOLD),
@@ -3542,16 +3928,19 @@ class PersonAIWorker:
 
     def _infer(self, backend, frame):
         started = time.perf_counter()
-        objects = self.models[backend](frame)
+        model = self.models[backend]
+        objects = model(frame)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         detections = []
-        raw_summary = []
-        raw_max = 0.0
+        raw_summary = list(getattr(model, "last_raw_summary", []) or [])
+        raw_max = float(getattr(model, "last_raw_max", 0.0) or 0.0)
+        use_model_raw = hasattr(model, "last_raw_summary")
         for obj in objects:
             score = float(obj.prob)
-            raw_max = max(raw_max, score)
             label_id = int(obj.label)
-            raw_summary.append((label_id, score))
+            if not use_model_raw:
+                raw_max = max(raw_max, score)
+                raw_summary.append((label_id, score))
             if score < AI_DETECTION_THRESHOLD:
                 continue
             label_id = int(obj.label)
@@ -4489,9 +4878,11 @@ def main():
         f"capture={INPUT_FPS}fps, live_timeline={LIVE_TIMELINE_FPS}fps"
     )
     log(
-        f"AI: enabled={AI_ENABLED} backend={AI_BACKEND} "
-        f"NanoDet target={AI_MODEL_TARGET_SIZE} "
-        f"person_threshold={AI_PERSON_THRESHOLD:.2f}"
+        f"AI: enabled={AI_ENABLED} model={AI_MODEL_TYPE} backend={AI_BACKEND} "
+        f"target={AI_MODEL_TARGET_SIZE} threads={AI_CPU_THREADS} "
+        f"fp16={AI_FP16} int8={AI_INT8} "
+        f"person_threshold={AI_PERSON_THRESHOLD:.2f} "
+        f"motion_gate={AI_MOTION_GATE}"
     )
     if LOW_LATENCY:
         log(
@@ -4593,6 +4984,8 @@ def main():
     last_ai_sequence = 0
     last_ai_submit_at = 0.0
     last_person_seen = 0.0
+    last_gate_motion_at = 0.0
+    ai_idle_interval = (1.0 / AI_IDLE_SUBMIT_FPS) if AI_IDLE_SUBMIT_FPS > 0 else 0.0
     person_temporal_filter = PersonTemporalFilter()
 
     publisher = None
@@ -4993,14 +5386,57 @@ def main():
             now = time.time()
 
             # ----------------------------------------------------
+            # Brightness (+ optional 3-frame motion gate for AI).
+            # ----------------------------------------------------
+            if frame_index % max(1, DETECT_EVERY_N_FRAMES) == 0:
+                gray_small = cv2.cvtColor(frame_view, cv2.COLOR_BGR2GRAY)
+                gray_small = cv2.resize(
+                    gray_small,
+                    (DETECT_WIDTH, DETECT_HEIGHT),
+                    interpolation=cv2.INTER_AREA,
+                )
+                if AI_MOTION_GATE and ai_worker is not None:
+                    gray_blur = cv2.GaussianBlur(gray_small, (3, 3), 0)
+                    if prev_prev_gray is not None and prev_gray is not None:
+                        if detect_motion(prev_prev_gray, prev_gray, gray_blur):
+                            last_gate_motion_at = time.monotonic()
+                    prev_prev_gray = prev_gray
+                    prev_gray = gray_blur
+                brightness = float(cv2.mean(gray_small)[0])
+                last_brightness = brightness
+            else:
+                brightness = last_brightness
+
+            # ----------------------------------------------------
             # Continuous AI COCO object detection (person events remain person-only).
             # The worker owns a one-slot latest-frame queue; inference
             # never blocks the RTSP / UDP / HLS main loop.
             # ----------------------------------------------------
             new_ai_result = False
+            ai_gate_state = "off"
             if ai_worker is not None:
                 ai_submit_now = time.monotonic()
-                if ai_submit_now - last_ai_submit_at >= AI_SUBMIT_INTERVAL:
+                if AI_MOTION_GATE:
+                    motion_hot = (
+                        event_active
+                        or (
+                            last_gate_motion_at > 0.0
+                            and (ai_submit_now - last_gate_motion_at) <= AI_MOTION_GATE_HOLD_S
+                        )
+                    )
+                    if motion_hot:
+                        ai_gate_state = "active"
+                        submit_interval = AI_SUBMIT_INTERVAL
+                    else:
+                        ai_gate_state = "idle"
+                        submit_interval = ai_idle_interval
+                else:
+                    submit_interval = AI_SUBMIT_INTERVAL
+
+                if (
+                    submit_interval > 0.0
+                    and (ai_submit_now - last_ai_submit_at) >= submit_interval
+                ):
                     ai_worker.submit(frame_view)
                     last_ai_submit_at = ai_submit_now
                 ai_state = ai_worker.snapshot()
@@ -5047,20 +5483,6 @@ def main():
                 current_boxes = []
                 current_person_boxes = []
                 confirmed_motion = False
-
-            # Brightness remains a cheap cosmetic metric. No motion
-            # segmentation is performed in continuous-AI mode.
-            if frame_index % max(1, DETECT_EVERY_N_FRAMES) == 0:
-                gray_small = cv2.cvtColor(frame_view, cv2.COLOR_BGR2GRAY)
-                gray_small = cv2.resize(
-                    gray_small,
-                    (DETECT_WIDTH, DETECT_HEIGHT),
-                    interpolation=cv2.INTER_AREA,
-                )
-                brightness = float(cv2.mean(gray_small)[0])
-                last_brightness = brightness
-            else:
-                brightness = last_brightness
 
 
             # ----------------------------------------------------
@@ -5300,6 +5722,7 @@ def main():
                 )
                 ai_err = str(ai_state.get("error", "") or "").strip()
                 ai_err_text = f" ai_err={ai_err[:120]}" if ai_err else ""
+                ai_gate_text = f" ai_gate={ai_gate_state}" if AI_MOTION_GATE else ""
                 log(
                     f"fps={stat_frames / elapsed:.2f} "
                     f"tx={stat_tx / elapsed:.2f} "
@@ -5314,9 +5737,11 @@ def main():
                     f"lag_max={stat_age_max:.0f}ms "
                     f"loop_avg={avg_loop:.0f}ms "
                     f"loop_max={stat_loop_max:.0f}ms "
+                    f"ai_model={AI_MODEL_TYPE} "
                     f"ai_backend={ai_state.get('backend', 'off')} "
                     f"ai_fps={ai_fps:.2f} ai_ms={ai_ms:.1f} "
-                    f"ai_qdrop={ai_state.get('queue_dropped', 0)} "
+                    f"ai_qdrop={ai_state.get('queue_dropped', 0)}"
+                    f"{ai_gate_text} "
                     f"cpu={cpu_text} mem={mem_text} py_rss={rss_mb:.1f}MB gpu={gpu_text} "
                     f"objects={len(current_boxes)} person={len(current_person_boxes)} "
                     f"event={event_active}"
