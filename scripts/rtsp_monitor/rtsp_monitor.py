@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-ARM64 RTSP monitor with continuous ncnn NanoDet person detection (low-latency live streaming).
+ARM64 RTSP monitor with continuous ncnn NanoDet COCO object detection (low-latency live streaming).
 
 Live pipeline:
     RTSP -> FFmpeg -> raw BGR -> Python/OpenCV
@@ -39,9 +39,9 @@ Latency design (LOW_LATENCY=1, the default):
       FFmpeg's stdout and drops stale frames instead of replaying them late.
     - The output FFmpeg has NO "-re": it never paces the pipe at a nominal
       frame rate, so a temporary slowdown cannot become permanent lag.
-    - The output PTS is anchored to the wall clock. Otherwise FFmpeg
-      timestamps by frame COUNT and a receiver playing by PTS/PCR slowly
-      drifts away from real time, growing its buffer second by second.
+    - The output PTS is anchored to the wall clock using a 1ms rawvideo
+      time base. A 24fps/6fps time base on a 12fps feed caused duplicate
+      and backwards DTS, encoder failures, and growing receiver latency.
       That is ONE possible "after a while it is 10s behind" symptom.
     - LIVE_OUTPUT_FPS caps the actual PUSH rate independently of motion
       detection. A simple FIFO receiver that never drops stale frames can
@@ -385,18 +385,22 @@ MAX_FRAME_AGE_MS = getenv_float("MAX_FRAME_AGE_MS", 120.0, minimum=0.0)
 # FFmpeg build rejects one of these child options.
 LIVE_MUX_TUNING = getenv_bool("LIVE_MUX_TUNING", True)
 
-# Anchor the output MPEG-TS timeline to the REAL wall clock.
+# Timestamp the rawvideo output pipes against the real wall clock.
 #
-# By default the rawvideo demuxer timestamps frame N at N/FPS seconds,
-# i.e. by frame COUNT. The actual write rate is never exactly FPS (frames
-# get dropped, motion detection varies, RTSP jitters). A receiver that
-# plays by PTS/PCR therefore sees a timeline that slowly runs faster or
-# slower than real time and its buffer grows second by second - this is
-# the "after a while it is 10s behind" symptom. Wall-clock timestamps make
-# the PTS gap equal the real gap between frames, so the drift disappears.
-# It also makes rolling segments / event MP4s follow real elapsed time
-# even when frames were dropped.
+# IMPORTANT: rawvideo has no embedded per-frame PTS. FFmpeg therefore uses
+# its declared input framerate as the timestamp time base. Using FPS=24 for
+# a 12fps feed (or HLS_FPS=6 for a 12fps feed) quantizes wall-clock PTS too
+# coarsely: consecutive frames can receive equal/backwards DTS. The log
+# showed exactly this, followed by MJPEG encoder failures and broken pipes.
+#
+# Use a 1ms rawvideo time base when wall-clock PTS is enabled. The actual
+# output stream rate is still inferred from packet timestamps; this does NOT
+# encode at 1000fps. A one-tick offset after the first frame avoids the
+# duplicate zero timestamp FFmpeg can assign to the first two pipe frames.
+# Set LIVE_WALLCLOCK_PTS=0 for monotonic frame-count timestamps at the
+# effective push rate (LIVE_TIMELINE_FPS).
 LIVE_WALLCLOCK_PTS = getenv_bool("LIVE_WALLCLOCK_PTS", True)
+RAWVIDEO_WALLCLOCK_RATE = 1000  # 1ms time base, not an encode frame-rate cap
 
 # FFmpeg's DEFAULT video sync mode is CFR: it duplicates or drops frames to
 # fill the declared "-framerate", even when every input frame already has a
@@ -413,8 +417,11 @@ LIVE_WALLCLOCK_PTS = getenv_bool("LIVE_WALLCLOCK_PTS", True)
 LIVE_VSYNC_PASSTHROUGH = getenv_bool("LIVE_VSYNC_PASSTHROUGH", True)
 
 
-def detect_sync_passthrough_args() -> list:
-    """Return the non-deprecated frame-sync args supported by this FFmpeg."""
+def _detect_ffmpeg_capabilities() -> tuple:
+    """Detect FFmpeg flags once at startup."""
+    sync_args = ["-vsync", "0"]
+    cfr_args = ["-vsync", "cfr"]
+    enc_tb_args = []
     try:
         result = subprocess.run(
             ["ffmpeg", "-hide_banner", "-h", "full"],
@@ -424,20 +431,19 @@ def detect_sync_passthrough_args() -> list:
         )
         text = result.stdout.decode("utf-8", errors="ignore")
         if "-fps_mode" in text:
-            return ["-fps_mode", "passthrough"]
+            sync_args = ["-fps_mode", "passthrough"]
+            cfr_args = ["-fps_mode", "cfr"]
+        if "-enc_time_base" in text:
+            enc_tb_args = ["-enc_time_base", "demux"]
     except Exception:
         pass
-    return ["-vsync", "0"]
+    return sync_args, cfr_args, enc_tb_args
 
 
-SYNC_PASSTHROUGH_ARGS = (
-    detect_sync_passthrough_args() if LIVE_VSYNC_PASSTHROUGH else []
-)
-SYNC_CFR_ARGS = (
-    ["-fps_mode", "cfr"]
-    if "-fps_mode" in SYNC_PASSTHROUGH_ARGS
-    else ["-vsync", "cfr"]
-)
+_FFMPEG_SYNC_ARGS, SYNC_CFR_ARGS, ENC_TIME_BASE_ARGS = _detect_ffmpeg_capabilities()
+SYNC_PASSTHROUGH_ARGS = _FFMPEG_SYNC_ARGS if LIVE_VSYNC_PASSTHROUGH else []
+if not LIVE_WALLCLOCK_PTS:
+    ENC_TIME_BASE_ARGS = []
 
 # Diagnostic overlay: stamp every pushed frame with the SENDER wall clock.
 # Compare the number shown on the receiver with a phone clock - that gap is
@@ -498,6 +504,30 @@ LIVE_OUTPUT_FPS = getenv_float("LIVE_OUTPUT_FPS", 24.0, minimum=0.0)
 # to keep roughly the old detection frequency if sensitivity matters.
 # ------------------------------------------------------------------
 INPUT_FPS = getenv_int("INPUT_FPS", FPS, minimum=1)
+
+# The main loop can never push faster than the decoded input rate. The
+# effective rate is therefore min(INPUT_FPS, LIVE_OUTPUT_FPS), unless the
+# push cap is disabled (0). Use this rate for GOP sizing and for the
+# frame-count timestamp fallback; do not trust a stale HLS_FPS override.
+LIVE_TIMELINE_FPS = max(
+    1,
+    int(round(
+        min(float(INPUT_FPS), LIVE_OUTPUT_FPS)
+        if LIVE_OUTPUT_FPS > 0 else float(INPUT_FPS)
+    )),
+)
+RAWVIDEO_INPUT_RATE = (
+    RAWVIDEO_WALLCLOCK_RATE if LIVE_WALLCLOCK_PTS else LIVE_TIMELINE_FPS
+)
+RAWVIDEO_WALLCLOCK_ARGS = (
+    ["-use_wallclock_as_timestamps", "1"] if LIVE_WALLCLOCK_PTS else []
+)
+# Strictly monotonic 1ms PTS: avoids equal/backwards DTS even when multiple
+# frames arrive within the same millisecond (e.g. burst after a brief stall).
+RAWVIDEO_PTS_FILTER = (
+    ["-vf", r"setpts=if(isnan(PREV_OUTPTS)\,PTS\,max(PTS\,PREV_OUTPTS+1))"]
+    if LIVE_WALLCLOCK_PTS else []
+)
 
 # Upstream backlog probe + auto-recovery.
 # Healthy: read_exact() blocks for ~1000/INPUT_FPS ms waiting for the next
@@ -593,12 +623,33 @@ DETECT_EVERY_N_FRAMES = getenv_int("DETECT_EVERY_N_FRAMES", 2, minimum=1)
 AI_ENABLED = getenv_bool("AI_ENABLED", True)
 AI_BACKEND = os.getenv("AI_BACKEND", "compare").strip().lower()
 AI_MODEL_TARGET_SIZE = getenv_int("AI_MODEL_TARGET_SIZE", 320, minimum=32)
-AI_PERSON_THRESHOLD = getenv_float("AI_PERSON_THRESHOLD", 0.40, minimum=0.01, maximum=1.0)
+# Separate general-object display confidence from person/event confidence.
+# 0.15 is too permissive for a 320x240 surveillance image and creates many
+# visually convincing but incorrect COCO labels. Keep the model-zoo cutoff
+# low for diagnostics, then apply stricter application-side thresholds.
+AI_PERSON_THRESHOLD = getenv_float("AI_PERSON_THRESHOLD", 0.55, minimum=0.01, maximum=1.0)
+AI_DETECTION_THRESHOLD = getenv_float("AI_DETECTION_THRESHOLD", 0.30, minimum=0.01, maximum=1.0)
+AI_MODEL_PROB_THRESHOLD = getenv_float("AI_MODEL_PROB_THRESHOLD", 0.05, minimum=0.01, maximum=1.0)
+AI_RAW_DIAGNOSTICS = getenv_bool("AI_RAW_DIAGNOSTICS", True)
 AI_NMS_THRESHOLD = getenv_float("AI_NMS_THRESHOLD", 0.30, minimum=0.01, maximum=1.0)
+# Cheap geometry gates for the COCO person class at the 320x240 source size.
+# Tune down for very distant people; set min height/area to 0 to disable.
+AI_PERSON_MIN_HEIGHT = getenv_int("AI_PERSON_MIN_HEIGHT", 16, minimum=0)
+AI_PERSON_MIN_AREA = getenv_int("AI_PERSON_MIN_AREA", 160, minimum=0)
+AI_PERSON_MIN_ASPECT = getenv_float("AI_PERSON_MIN_ASPECT", 0.12, minimum=0.0)
+AI_PERSON_MAX_ASPECT = getenv_float("AI_PERSON_MAX_ASPECT", 1.35, minimum=AI_PERSON_MIN_ASPECT)
+# Require the same person to be detected in at least 2 of the last 3
+# inference results before it can trigger an event or be drawn as a person.
+AI_PERSON_CONFIRM_HITS = getenv_int("AI_PERSON_CONFIRM_HITS", 2, minimum=1)
+AI_PERSON_CONFIRM_WINDOW = getenv_int("AI_PERSON_CONFIRM_WINDOW", 3, minimum=AI_PERSON_CONFIRM_HITS)
+AI_PERSON_TRACK_IOU = getenv_float("AI_PERSON_TRACK_IOU", 0.08, minimum=0.0, maximum=1.0)
 AI_CPU_THREADS = getenv_int("AI_CPU_THREADS", 1, minimum=1)
 AI_BENCHMARK_WARMUP = getenv_int("AI_BENCHMARK_WARMUP", 3, minimum=1)
 AI_BENCHMARK_RUNS = getenv_int("AI_BENCHMARK_RUNS", 15, minimum=3)
 AI_RESULT_TTL = getenv_float("AI_RESULT_TTL", 2.0, minimum=0.1)
+# Cap inference independently from video output. Latest-frame queue means no backlog.
+AI_SUBMIT_FPS = getenv_float("AI_SUBMIT_FPS", 5.0, minimum=0.5)
+AI_SUBMIT_INTERVAL = 1.0 / AI_SUBMIT_FPS
 AI_MAX_DETECTIONS = getenv_int("AI_MAX_DETECTIONS", 8, minimum=1)
 AI_VULKAN_ICD = os.getenv(
     "AI_VULKAN_ICD",
@@ -606,6 +657,23 @@ AI_VULKAN_ICD = os.getenv(
 ).strip()
 AI_VULKAN_EXPERIMENTAL = getenv_bool("AI_VULKAN_EXPERIMENTAL", True)
 AI_LOG_METRICS = getenv_bool("AI_LOG_METRICS", True)
+
+# Official COCO-80 label order used by the ncnn Model Zoo NanoDet-m model.
+COCO_CLASSES = (
+    "Person", "Bicycle", "Car", "Motorcycle", "Airplane", "Bus", "Train",
+    "Truck", "Boat", "Traffic light", "Fire hydrant", "Stop sign",
+    "Parking meter", "Bench", "Bird", "Cat", "Dog", "Horse", "Sheep",
+    "Cow", "Elephant", "Bear", "Zebra", "Giraffe", "Backpack", "Umbrella",
+    "Handbag", "Tie", "Suitcase", "Frisbee", "Skis", "Snowboard",
+    "Sports ball", "Kite", "Baseball bat", "Baseball glove", "Skateboard",
+    "Surfboard", "Tennis racket", "Bottle", "Wine glass", "Cup", "Fork",
+    "Knife", "Spoon", "Bowl", "Banana", "Apple", "Sandwich", "Orange",
+    "Broccoli", "Carrot", "Hot dog", "Pizza", "Donut", "Cake", "Chair",
+    "Couch", "Potted plant", "Bed", "Dining table", "Toilet", "TV",
+    "Laptop", "Mouse", "Remote", "Keyboard", "Cell phone", "Microwave",
+    "Oven", "Toaster", "Sink", "Refrigerator", "Book", "Clock", "Vase",
+    "Scissors", "Teddy bear", "Hair drier", "Toothbrush",
+)
 
 # 3-frame motion parameters at DETECT_WIDTH x DETECT_HEIGHT.
 MOTION_THRESHOLD = getenv_int("MOTION_THRESHOLD", 22, minimum=1, maximum=255)
@@ -747,33 +815,29 @@ PUBLISH_LATEST_JPG = getenv_bool("PUBLISH_LATEST_JPG", True)
 # No second RTSP connection, no second decode/scale. HLS therefore DOES
 # carry the Python overlay (SENT clock, motion boxes, brightness).
 #
-# -use_wallclock_as_timestamps 1 is MANDATORY here. Without it the
-# rawvideo demuxer timestamps by frame COUNT and dropped frames make the
-# HLS timeline drift (measured: 6.5s of media over 11s of wall clock).
-# Offline proof: 3s and 8s zero-frame stalls still give uniform 2s
-# segments, zero DISCONTINUITY tags, zero ffmpeg warnings.
+# HLS uses the same 1ms wall-clock time base as the UDP output. HLS_FPS
+# below is only the GOP/keyframe cadence and is derived from the effective
+# push rate, not used as the rawvideo timestamp time base.
 # ------------------------------------------------------------------
 HLS_ENABLED = getenv_bool("HLS_ENABLED", True)
-# -framerate MUST match the rate at which HlsPublisher actually writes
-# frames (the main loop's push cap). FFmpeg runs in CFR mode: declaring 25
-# while feeding 6 makes it DUPLICATE every frame to fill the declared rate.
-# Measured locally (diag_hls.py): 6fps feed + "-framerate 25" -> 50 packets
-# per 2s segment at 25/1 fps; "-framerate 6" + "-g 12" -> 12 packets per
-# 2s segment at 6/1 fps, clean EXTINF:2.000000. The live ARM box showed the
-# same effect more strongly: 99 packets / 3s at 33/1 fps with EXTINF:3.
-# -g itself need not match: the HLS muxer forces an IDR at each segment
-# boundary on its own (verify_gop.py). Only the declared -framerate matters.
-# An explicit HLS_FPS in .env still overrides this.
-_hls_feed_fps = LIVE_OUTPUT_FPS if LIVE_OUTPUT_FPS > 0 else INPUT_FPS
-HLS_FPS = getenv_int("HLS_FPS", max(1, round(_hls_feed_fps)), minimum=1)
-HLS_QUEUE_SIZE = getenv_int("HLS_QUEUE_SIZE", 1, minimum=1)
+# HLS_FPS controls GOP/keyframe cadence only. The HLS rawvideo input uses
+# RAWVIDEO_INPUT_RATE (1000Hz when wall-clock timestamps are enabled), so
+# actual frame-arrival spacing is not quantized to the GOP rate. Derive GOP
+# cadence from the effective submitted FPS; a stale HLS_FPS override must
+# not make a 12fps feed look like 6fps.
+# HLS frame cadence must match the frames actually submitted by main().
+# An old HLS_FPS=6 override with a 12fps feed creates duplicate timestamps
+# and makes the live playlist timeline run at the wrong rate. Keep the env
+# variable readable for diagnostics, but derive the active value safely.
+HLS_FPS = LIVE_TIMELINE_FPS
+HLS_QUEUE_SIZE = max(1, int(os.getenv("HLS_QUEUE_SIZE", "1")))
 # HLS end-to-end latency is roughly (HLS_TIME x hls.js liveSyncDurationCount)
 # plus one segment still being encoded. 2s segments + count=3 used to mean
 # ~6-8s of playback delay. 1s segments + count=2 bring that down to ~2-3s
 # while still leaving one segment of safety against a missing/Cold edge
 # segment. Do NOT go below 1s with MPEG-TS: sub-second segments add heavy
 # per-segment TS/m3u8 overhead and some players cannot handle them.
-HLS_TIME = getenv_float("HLS_TIME", 1.0, minimum=0.5)
+HLS_TIME = float(os.getenv("HLS_TIME", "1"))
 # Number of segments kept in the live playlist AND on disk. FFmpeg's
 # delete_segments removes a .ts as soon as it falls out of this window, so
 # 5 x 2s = only ~10s of origin lifetime: a CDN edge or a player holding a
@@ -781,22 +845,18 @@ HLS_TIME = getenv_float("HLS_TIME", 1.0, minimum=0.5)
 # the default is 30 x 1s = ~30s: still only a few MB, but it keeps the old
 # 30s safety window for CDN edge propagation. Raise further if your CDN has
 # slow edge propagation.
-HLS_LIST_SIZE = getenv_int("HLS_LIST_SIZE", 30, minimum=2)
-# Without split_by_time the HLS muxer waits for the next keyframe AFTER
-# hls_time before closing a segment, so a dropped/jittery frame can make a
-# "1s" segment 1.5-2s. With it, segments close on the time grid and the
-# playlist EXTINF stays equal to HLS_TIME (verified locally: 1.000000 each).
-# Set HLS_SPLIT_BY_TIME=0 if a very old FFmpeg build rejects the flag.
-HLS_SPLIT_BY_TIME = getenv_bool("HLS_SPLIT_BY_TIME", True)
-HLS_H264_ENCODER = os.getenv("HLS_H264_ENCODER", "libx264").strip()
-HLS_VIDEO_BITRATE = os.getenv("HLS_VIDEO_BITRATE", "700k").strip()
-HLS_X264_PRESET = os.getenv("HLS_X264_PRESET", "ultrafast").strip()
-HLS_RESTART_DELAY = getenv_float("HLS_RESTART_DELAY", 2.0, minimum=0.1)
-HLS_RESTART_MAX_DELAY = getenv_float(
-    "HLS_RESTART_MAX_DELAY",
-    30.0,
-    minimum=HLS_RESTART_DELAY,
-)
+HLS_LIST_SIZE = int(os.getenv("HLS_LIST_SIZE", "30"))
+# HLS segments MUST begin at an IDR/keyframe. split_by_time cuts at an
+# arbitrary timestamp and can start a TS segment with P/B frames that depend
+# on the previous segment. That is a common cause of persistent mosaic/block
+# corruption after segment switches, seeks, CDN cache misses, or packet loss.
+# Keep this setting only for backward-compatible env parsing; it is ignored.
+HLS_SPLIT_BY_TIME = False
+HLS_H264_ENCODER = os.getenv("HLS_H264_ENCODER", "libx264")
+HLS_VIDEO_BITRATE = os.getenv("HLS_VIDEO_BITRATE", "700k")
+HLS_X264_PRESET = os.getenv("HLS_X264_PRESET", "ultrafast")
+HLS_RESTART_DELAY = float(os.getenv("HLS_RESTART_DELAY", "2.0"))
+HLS_RESTART_MAX_DELAY = float(os.getenv("HLS_RESTART_MAX_DELAY", "30.0"))
 
 DISPLAY = getenv_bool("DISPLAY", False)
 DEBUG = getenv_bool("DEBUG", True)
@@ -2394,20 +2454,24 @@ def build_hls_command(hls_dir: Path) -> list:
         "-f", "rawvideo",
         "-pix_fmt", "bgr24",
         "-video_size", f"{WIDTH}x{HEIGHT}",
-        "-framerate", str(HLS_FPS),
-        # Anchor PTS to the REAL arrival time of each frame. Without this
-        # the rawvideo demuxer counts FRAMES, so dropped frames compress
-        # the timeline (measured: 6.5s of media over 11s of wall clock).
-        "-use_wallclock_as_timestamps", "1",
+        # The 1ms input time base preserves real arrival-time spacing even
+        # when the actual feed is 6/12/24fps. Using HLS_FPS here would
+        # quantize PTS to 1/6 or 1/12 second and produce duplicate DTS.
+        "-framerate", str(RAWVIDEO_INPUT_RATE),
+        *RAWVIDEO_WALLCLOCK_ARGS,
         "-i", "pipe:0",
 
         "-map", "0:v",
         "-an",
-        # Do NOT let FFmpeg duplicate/drop frames to fill -framerate. Each
-        # frame written by the HLS writer thread becomes exactly one encoded
-        # frame; wall-clock PTS then give a real-time HLS timeline.
+        # Nudge every frame after the first by one 1ms tick. FFmpeg can
+        # assign PTS=0 to both the first and second raw-pipe frames at
+        # process startup; this prevents the startup-only DTS collision.
+        *RAWVIDEO_PTS_FILTER,
+        # Do NOT let FFmpeg duplicate/drop frames. Each submitted frame is
+        # encoded once and its wall-clock PTS preserves elapsed time.
         *SYNC_PASSTHROUGH_ARGS,
         "-c:v", HLS_H264_ENCODER,
+        *ENC_TIME_BASE_ARGS,
         "-pix_fmt", "yuv420p",
         "-b:v", HLS_VIDEO_BITRATE,
         # Force an IDR every HLS_TIME seconds so segments really are
@@ -2415,23 +2479,26 @@ def build_hls_command(hls_dir: Path) -> list:
         "-g", str(gop),
         "-keyint_min", str(gop),
         "-sc_threshold", "0",
+        # Request an IDR on the media timeline, not merely every N submitted
+        # frames. The HLS queue intentionally drops stale frames under load;
+        # frame-count-only GOP timing can therefore drift from segment time.
+        "-force_key_frames", f"expr:gte(t,n_forced*{HLS_TIME:g})",
     ]
     if HLS_H264_ENCODER == "libx264":
         command += [
             "-preset", HLS_X264_PRESET,
             "-tune", "zerolatency",
+            # Closed GOPs ensure a segment never references frames from the
+            # preceding TS segment.
+            "-x264-params", "open-gop=0:scenecut=0",
         ]
 
-    # FFmpeg rejects split_by_time together with independent_segments
-    # ("cannot be enabled together") and silently drops the latter, which
-    # spams a warning on every start. They are mutually exclusive by design:
-    # split_by_time cuts on the clock, independent_segments cuts at IDRs.
-    # Prefer the low-latency time grid and omit the conflicting flag.
-    hls_flags = "delete_segments+omit_endlist+temp_file"
-    if HLS_SPLIT_BY_TIME:
-        hls_flags += "+split_by_time"
-    else:
-        hls_flags += "+independent_segments"
+    # Do not use split_by_time: it permits non-keyframe segment boundaries.
+    # independent_segments is valid because force_key_frames requests IDRs
+    # on the HLS segment timeline. The muxer may make a segment slightly
+    # longer than HLS_TIME while waiting for the next IDR; this is preferable
+    # to publishing undecodable segment starts.
+    hls_flags = "delete_segments+omit_endlist+temp_file+independent_segments"
 
     command += [
         "-f", "hls",
@@ -2454,6 +2521,172 @@ def build_hls_command(hls_dir: Path) -> list:
         str(playlist),
     ]
     return command
+
+
+def write_all(pipe, payload: bytes) -> None:
+    """Write exactly one complete rawvideo frame or raise an error.
+
+    A short write would shift every subsequent byte boundary because rawvideo
+    has no per-frame headers. Keep writing the remainder until the whole frame
+    has been accepted by the pipe.
+    """
+    view = memoryview(payload)
+    offset = 0
+    total = len(view)
+    while offset < total:
+        written = pipe.write(view[offset:])
+        if written is None or written <= 0:
+            raise BrokenPipeError("rawvideo pipe accepted zero bytes")
+        offset += written
+    pipe.flush()
+
+
+def clear_frame_queue(frame_queue: queue.Queue) -> int:
+    """Discard queued frames when an FFmpeg process generation changes."""
+    discarded = 0
+    while True:
+        try:
+            frame_queue.get_nowait()
+            discarded += 1
+        except queue.Empty:
+            return discarded
+
+
+def sampled_bgr_stats(frame: np.ndarray) -> tuple:
+    """Cheap sampled chroma/luma diagnostics for the decoded BGR source."""
+    sample = frame[::16, ::16, :].astype(np.int16, copy=False)
+    hi = sample.max(axis=2)
+    lo = sample.min(axis=2)
+    chroma = float((hi - lo).mean())
+    # Approximate luma only for detecting a nearly uniform/blank source frame.
+    luma = (29 * sample[:, :, 0] + 150 * sample[:, :, 1] + 77 * sample[:, :, 2]) >> 8
+    luma_std = float(luma.std())
+    return chroma, luma_std
+
+
+class OutputFrameWriter:
+    """Non-blocking latest-frame writer for the UDP/rolling FFmpeg process.
+
+    The main video loop only replaces a one-frame queue slot. A dedicated
+    thread owns all writes/flushes, so FFmpeg pipe backpressure cannot stall
+    RTSP frame consumption, AI result handling, or HLS submission.
+    """
+
+    def __init__(self, process):
+        self.queue = queue.Queue(maxsize=1)
+        self._process_lock = threading.Lock()
+        self.process = process
+        self.stop_event = threading.Event()
+        self.broken_event = threading.Event()
+        self.thread = threading.Thread(
+            target=self._run, name="udp-output-writer", daemon=True
+        )
+        self.dropped = 0
+        self.written = 0
+        self.last_error = ""
+        self.last_write_at = time.monotonic()
+        self.write_started_at = 0.0
+        self.write_busy = threading.Event()
+
+    def start(self):
+        self.thread.start()
+
+    def set_process(self, process):
+        # Never feed a frame captured for the previous FFmpeg process into
+        # the replacement process. Start the new rawvideo stream at a clean
+        # frame boundary using the next freshly captured frame.
+        discarded = clear_frame_queue(self.queue)
+        with self._process_lock:
+            self.process = process
+        self.broken_event.clear()
+        if discarded:
+            log(f"output writer discarded {discarded} stale frame(s) on restart")
+
+    def get_process(self):
+        with self._process_lock:
+            return self.process
+
+    def submit(self, payload):
+        if self.stop_event.is_set():
+            return False
+        try:
+            self.queue.put_nowait(payload)
+            return True
+        except queue.Full:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                pass
+            self.dropped += 1
+            try:
+                self.queue.put_nowait(payload)
+                return True
+            except queue.Full:
+                self.dropped += 1
+                return False
+
+    def take_dropped(self):
+        count = self.dropped
+        self.dropped = 0
+        return count
+
+    def stalled(self, timeout=3.0):
+        return (
+            self.write_busy.is_set()
+            and time.monotonic() - self.write_started_at > timeout
+        )
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            try:
+                payload = self.queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            proc = self.get_process()
+            if proc is None or proc.poll() is not None:
+                self.broken_event.set()
+                continue
+            self.write_started_at = time.monotonic()
+            self.write_busy.set()
+            try:
+                if len(payload) != WIDTH * HEIGHT * 3:
+                    raise ValueError(
+                        f"invalid UDP rawvideo frame size: {len(payload)}"
+                    )
+                write_all(proc.stdin, payload)
+                self.written += 1
+                self.last_write_at = time.monotonic()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                # Do not let an old process report breakage after a replacement.
+                if self.get_process() is proc:
+                    self.broken_event.set()
+                    log(f"output ffmpeg writer failed: {self.last_error}")
+            finally:
+                self.write_busy.clear()
+
+    def close(self, terminate_process=True):
+        self.stop_event.set()
+        proc = self.get_process()
+        # Terminating first releases a writer blocked in a pipe write. Do not
+        # close BufferedWriter from another thread while it owns its lock.
+        if terminate_process and proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            except Exception:
+                pass
+        if self.thread.is_alive():
+            self.thread.join(timeout=2.0)
+        try:
+            if proc is not None and proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
 
 
 class HlsPublisher:
@@ -2535,6 +2768,11 @@ class HlsPublisher:
             cleanup_hls_dir(self.hls_dir)
             started_at = time.monotonic()
             try:
+                # A restarted rawvideo process must not inherit a frame from
+                # the previous process generation.
+                discarded = clear_frame_queue(self.queue)
+                if discarded:
+                    log(f"HLS discarded {discarded} stale frame(s) on restart")
                 # Keep a LOCAL reference: close() may set self.process to
                 # None from the main thread while we are still writing.
                 proc = self._spawn()
@@ -2564,8 +2802,11 @@ class HlsPublisher:
                 except queue.Empty:
                     continue
                 try:
-                    proc.stdin.write(payload)
-                    proc.stdin.flush()
+                    if len(payload) != WIDTH * HEIGHT * 3:
+                        raise ValueError(
+                            f"invalid HLS rawvideo frame size: {len(payload)}"
+                        )
+                    write_all(proc.stdin, payload)
                 except (BrokenPipeError, OSError, ValueError):
                     break
 
@@ -2734,12 +2975,9 @@ def start_output_ffmpeg(rolling_dir: Path) -> subprocess.Popen:
     )
     tee_output = "|".join(branches)
 
-    # See LIVE_WALLCLOCK_PTS above. This is the fix for gradual latency
-    # drift: PTS gaps then equal the REAL gaps between written frames.
-    wallclock_opts = (
-        ["-use_wallclock_as_timestamps", "1"]
-        if LIVE_WALLCLOCK_PTS else []
-    )
+    # Use the same high-resolution PTS clock as HLS. The previous code
+    # declared -framerate FPS (often 24) while the loop actually submitted
+    # about 12fps. That coarse 1/FPS time base caused repeated/backwards DTS.
 
     command = [
         "ffmpeg",
@@ -2751,17 +2989,22 @@ def start_output_ffmpeg(rolling_dir: Path) -> subprocess.Popen:
         "-f", "rawvideo",
         "-pix_fmt", "bgr24",
         "-video_size", f"{WIDTH}x{HEIGHT}",
-        "-framerate", str(FPS),
-        *wallclock_opts,
+        "-framerate", str(RAWVIDEO_INPUT_RATE),
+        *RAWVIDEO_WALLCLOCK_ARGS,
         "-i", "pipe:0",
 
         "-map", "0:v",
         "-an",
+        # Avoid a duplicate zero PTS on the first two frames after startup.
+        *RAWVIDEO_PTS_FILTER,
         # One Python write = one coded JPEG frame. Default CFR sync would
         # duplicate frames whenever real arrival lags behind -framerate,
         # turning a temporary hiccup into extra packets on the wire.
         *SYNC_PASSTHROUGH_ARGS,
         "-c:v", MJPEG_ENCODER,
+        # Preserve the 1ms demux time base so bursty frames do not get
+        # quantized back to 1/24s and trigger Non-monotonic DTS warnings.
+        *ENC_TIME_BASE_ARGS,
         "-q:v", str(MJPEG_QUALITY),
         "-pix_fmt", "yuvj420p",
 
@@ -3118,6 +3361,69 @@ class ProcessMetrics:
         }
 
 
+def _box_iou(a, b):
+    ax, ay, aw, ah = a[:4]
+    bx, by, bw, bh = b[:4]
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+class PersonTemporalFilter:
+    """Low-cost greedy association; reject one-frame person hallucinations."""
+
+    def __init__(self):
+        self.tracks = []
+
+    @staticmethod
+    def _near(a, b):
+        ax, ay, aw, ah = a[:4]
+        bx, by, bw, bh = b[:4]
+        acx, acy = ax + aw * 0.5, ay + ah * 0.5
+        bcx, bcy = bx + bw * 0.5, by + bh * 0.5
+        distance = ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5
+        scale = max(12.0, 0.55 * max((aw * aw + ah * ah) ** 0.5,
+                                    (bw * bw + bh * bh) ** 0.5))
+        return distance <= scale
+
+    def update(self, detections):
+        ordered = sorted(detections, key=lambda d: d[4], reverse=True)
+        used = set()
+        next_tracks = []
+        for track in self.tracks:
+            best_i, best_quality = None, -1.0
+            for i, det in enumerate(ordered):
+                if i in used:
+                    continue
+                overlap = _box_iou(track["box"], det)
+                near = self._near(track["box"], det)
+                if overlap >= AI_PERSON_TRACK_IOU or near:
+                    quality = overlap + (0.25 if near else 0.0)
+                    if quality > best_quality:
+                        best_i, best_quality = i, quality
+            history = list(track["history"])
+            if best_i is not None:
+                det = ordered[best_i]
+                used.add(best_i)
+                history = (history + [1])[-AI_PERSON_CONFIRM_WINDOW:]
+                next_tracks.append({"box": det, "history": history})
+            else:
+                history = (history + [0])[-AI_PERSON_CONFIRM_WINDOW:]
+                if any(history):
+                    next_tracks.append({"box": track["box"], "history": history})
+
+        for i, det in enumerate(ordered):
+            if i not in used:
+                next_tracks.append({"box": det, "history": [1]})
+
+        self.tracks = next_tracks
+        return [t["box"] for t in self.tracks
+                if sum(t["history"]) >= AI_PERSON_CONFIRM_HITS
+                and t["history"][-1] == 1]
+
+
 class PersonAIWorker:
     """
     Latest-frame asynchronous NanoDet worker.
@@ -3222,7 +3528,7 @@ class PersonAIWorker:
     def _load_model(self, backend, use_gpu):
         detector = self.NanoDet(
             target_size=AI_MODEL_TARGET_SIZE,
-            prob_threshold=AI_PERSON_THRESHOLD,
+            prob_threshold=min(AI_MODEL_PROB_THRESHOLD, AI_DETECTION_THRESHOLD),
             nms_threshold=AI_NMS_THRESHOLD,
             num_threads=AI_CPU_THREADS,
             use_gpu=use_gpu,
@@ -3230,25 +3536,84 @@ class PersonAIWorker:
         self.models[backend] = detector
         log(
             f"[AI] NanoDet model loaded: backend={backend}, "
-            f"target={AI_MODEL_TARGET_SIZE}, threads={AI_CPU_THREADS}"
+            f"target={AI_MODEL_TARGET_SIZE}, model_threshold={min(AI_MODEL_PROB_THRESHOLD, AI_DETECTION_THRESHOLD):.2f}, "
+            f"display_threshold={AI_DETECTION_THRESHOLD:.2f}, threads={AI_CPU_THREADS}"
         )
 
     def _infer(self, backend, frame):
         started = time.perf_counter()
         objects = self.models[backend](frame)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        boxes = []
+        detections = []
+        raw_summary = []
+        raw_max = 0.0
         for obj in objects:
-            # COCO class 0 is person in the official ncnn NanoDet model zoo.
-            if int(obj.label) != 0 or float(obj.prob) < AI_PERSON_THRESHOLD:
+            score = float(obj.prob)
+            raw_max = max(raw_max, score)
+            label_id = int(obj.label)
+            raw_summary.append((label_id, score))
+            if score < AI_DETECTION_THRESHOLD:
                 continue
-            x = max(0, min(self.width - 1, int(round(float(obj.x)))))
-            y = max(0, min(self.height - 1, int(round(float(obj.y)))))
-            w = max(1, min(self.width - x, int(round(float(obj.w)))))
-            h = max(1, min(self.height - y, int(round(float(obj.h)))))
-            boxes.append((x, y, w, h, float(obj.prob)))
-        boxes.sort(key=lambda item: item[4], reverse=True)
-        return boxes[:AI_MAX_DETECTIONS], elapsed_ms
+            label_id = int(obj.label)
+            if 0 <= label_id < len(COCO_CLASSES):
+                label_name = COCO_CLASSES[label_id]
+            else:
+                label_name = f"Class-{label_id}"
+            # ncnn.model_zoo returns Detect_Object instances. In current
+            # ncnn builds the box is exposed as obj.rect=(x, y, w, h), not
+            # obj.x/obj.y/obj.w/obj.h. Keep compatibility with both layouts.
+            rect = getattr(obj, "rect", None)
+            if rect is not None:
+                if all(hasattr(rect, name) for name in ("x", "y")):
+                    rx = float(rect.x)
+                    ry = float(rect.y)
+                    rw = float(getattr(rect, "width", getattr(rect, "w", 0.0)))
+                    rh = float(getattr(rect, "height", getattr(rect, "h", 0.0)))
+                else:
+                    try:
+                        rx, ry, rw, rh = (float(v) for v in rect[:4])
+                    except Exception as rect_exc:
+                        raise TypeError(
+                            f"unsupported Detect_Object.rect={type(rect).__name__}: {rect!r}"
+                        ) from rect_exc
+            elif all(hasattr(obj, name) for name in ("x", "y", "w", "h")):
+                rx, ry, rw, rh = (float(getattr(obj, name)) for name in ("x", "y", "w", "h"))
+            else:
+                attrs = [name for name in dir(obj) if not name.startswith("_")]
+                raise TypeError(
+                    "unsupported ncnn Detect_Object layout; "
+                    f"type={type(obj).__name__}, attrs={attrs[:30]}"
+                )
+
+            # Reject malformed / empty boxes before clipping to the source frame.
+            if not all(np.isfinite(v) for v in (rx, ry, rw, rh)) or rw <= 0 or rh <= 0:
+                continue
+            x1 = max(0, min(self.width - 1, int(round(rx))))
+            y1 = max(0, min(self.height - 1, int(round(ry))))
+            x2 = max(0, min(self.width, int(round(rx + rw))))
+            y2 = max(0, min(self.height, int(round(ry + rh))))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            detections.append((x1, y1, x2 - x1, y2 - y1, score, label_id, label_name))
+        detections.sort(key=lambda item: item[4], reverse=True)
+        if AI_RAW_DIAGNOSTICS:
+            now = time.monotonic()
+            last = getattr(self, "_last_raw_diag", 0.0)
+            if now - last >= 5.0:
+                self._last_raw_diag = now
+                top = sorted(raw_summary, key=lambda item: item[1], reverse=True)[:5]
+                top_text = ", ".join(
+                    f"{COCO_CLASSES[label] if 0 <= label < len(COCO_CLASSES) else label}:{score:.3f}"
+                    for label, score in top
+                ) or "none"
+                log(
+                    f"[AI-RAW] backend={backend} raw={len(raw_summary)} "
+                    f"accepted={len(detections)} max={raw_max:.3f} "
+                    f"threshold={AI_DETECTION_THRESHOLD:.2f} top=[{top_text}] "
+                    f"frame={frame.shape[1]}x{frame.shape[0]} "
+                    f"mean={float(np.mean(frame)):.1f}"
+                )
+        return detections[:AI_MAX_DETECTIONS], elapsed_ms
 
     def _benchmark_and_select(self):
         if "vulkan" not in self.models:
@@ -3567,65 +3932,60 @@ def draw_live_clock(frame, captured_at: float, loop_ms: float = 0.0) -> None:
     )
 
 
-def draw_boxes(frame, boxes) -> None:
-    font_scale = max(0.35, round(WIDTH / 800.0, 2))
+def draw_boxes(frame, detections) -> None:
+    """Draw every detected COCO object with its name and confidence."""
+    font_scale = max(0.34, min(0.55, round(WIDTH / 750.0, 2)))
     box_thickness = max(1, int(WIDTH / 200.0))
+    best = max(detections, key=lambda item: item[4]) if detections else None
 
-    for idx, item in enumerate(boxes, 1):
-        x, y, w, h = item[:4]
-        score = float(item[4]) if len(item) > 4 else None
-        x2 = x + w
-        y2 = y + h
-
-        cv2.rectangle(
-            frame,
-            (x, y),
-            (x2, y2),
-            (0, 255, 0),
-            box_thickness,
+    for item in detections:
+        x, y, w, h, score = item[:5]
+        label_name = item[6] if len(item) > 6 else "Object"
+        is_best = item is best
+        color = (0, 220, 0) if not is_best else (0, 255, 255)
+        x2 = min(WIDTH - 1, x + w)
+        y2 = min(HEIGHT - 1, y + h)
+        cv2.rectangle(frame, (x, y), (x2, y2), color, box_thickness)
+        caption = f"{label_name} {score * 100:.1f}%"
+        text_y = max(12, y - 4)
+        (tw, th), baseline = cv2.getTextSize(
+            caption, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1
         )
-
+        # Solid dark label background improves legibility on bright scenes.
+        bx1 = max(0, x)
+        by1 = max(0, text_y - th - baseline - 2)
+        bx2 = min(WIDTH - 1, bx1 + tw + 4)
+        by2 = min(HEIGHT - 1, text_y + baseline)
+        cv2.rectangle(frame, (bx1, by1), (bx2, by2), color, -1)
         cv2.putText(
-            frame,
-            (f"PERSON {idx} {score:.2f}" if score is not None else f"PERSON {idx}"),
-            (x, max(int(14 * font_scale / 0.4), y - 4)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale,
-            (0, 255, 0),
-            1,
-            cv2.LINE_AA,
+            frame, caption, (bx1 + 2, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX, font_scale,
+            (0, 0, 0), 1, cv2.LINE_AA,
         )
 
 
-def draw_info(frame, brightness, box_count, event_active) -> None:
-    """Draw transparent text only; dynamically scales text to resolution."""
+def draw_info(frame, brightness, detections, person_count, event_active, ai_state=None) -> None:
+    """Show detection totals, top-ranked object, backend and AI FPS."""
     percent = brightness * 100.0 / 255.0
-
-    text1 = f"Brightness: {brightness:.1f} ({percent:.1f}%)"
-
-    status = f"Person: {box_count}"
+    scale = max(0.34, min(0.48, round(WIDTH / 800.0, 2)))
+    y1 = int(HEIGHT * 0.075)
+    y2 = int(HEIGHT * 0.16)
+    y3 = int(HEIGHT * 0.245)
+    put_outlined_text(frame, f"Brightness: {brightness:.1f} ({percent:.1f}%)", (8, y1), scale, (255, 255, 255))
+    status = f"Objects: {len(detections)}  Persons: {person_count}"
     if event_active:
         status += " EVENT"
-
-    scale = max(0.38, round(WIDTH / 750.0, 2))
-    line1_y = int(HEIGHT * 0.075)
-    line2_y = int(HEIGHT * 0.16)
-
-    # Transparent outlined text (white / yellow), no background bar.
-    put_outlined_text(
-        frame,
-        text1,
-        (8, line1_y),
-        scale,
-        (255, 255, 255),
-    )
-    put_outlined_text(
-        frame,
-        status,
-        (8, line2_y),
-        scale,
-        (0, 255, 255),
-    )
+    put_outlined_text(frame, status, (8, y2), scale, (0, 255, 255))
+    if detections:
+        best = max(detections, key=lambda item: item[4])
+        best_text = f"BEST: {best[6]} {best[4] * 100:.1f}%"
+    else:
+        best_text = "BEST: none"
+    if ai_state:
+        best_text += f"  AI:{ai_state.get('fps', 0.0):.1f}FPS {ai_state.get('backend', 'n/a')}"
+        if ai_state.get("error"):
+            best_text = "AI ERROR: " + str(ai_state["error"])[:70]
+    put_outlined_text(frame, best_text, (8, y3), scale, (0, 255, 0))
 
 
 # ============================================================
@@ -3910,8 +4270,9 @@ def encode_event_mp4(
                 escaped = path.as_posix().replace("'", "'\\''")
                 fp.write(f"file '{escaped}'\n")
 
-        gop = max(1, FPS * 2)
-        keyint_min = max(1, FPS)
+        target_fps = max(1, LIVE_TIMELINE_FPS)
+        gop = max(1, target_fps * 2)
+        keyint_min = max(1, target_fps)
 
         command = [
             "ffmpeg",
@@ -3929,7 +4290,7 @@ def encode_event_mp4(
             "-vf", "scale=in_range=full:out_range=tv,format=yuv420p",
             "-color_range", "tv",
             *SYNC_CFR_ARGS,
-            "-r", str(FPS),
+            "-r", str(target_fps),
             "-c:v", EVENT_H264_ENCODER,
             "-g", str(gop),
             "-keyint_min", str(keyint_min),
@@ -4080,7 +4441,7 @@ def process_finished_event(
             f"Time: {start_text}\n"
             f"Duration: about {duration:.1f}s\n"
             f"Person detections: {motion_count}\n"
-            f"Video: {WIDTH}x{HEIGHT}@{FPS}"
+            f"Video: {WIDTH}x{HEIGHT}@{LIVE_TIMELINE_FPS}fps"
         )
         if public_url:
             caption += f"\nReplay: {public_url}"
@@ -4123,7 +4484,10 @@ def main():
 
     log("ARM64 RTSP person-AI monitor starting (low-latency live)")
     log(f"rtsp source: {_mask_url_credentials(RTSP_URL)} (transport={RTSP_TRANSPORT})")
-    log(f"output: {WIDTH}x{HEIGHT}@{FPS} (capture {INPUT_FPS}fps)")
+    log(
+        f"output: {WIDTH}x{HEIGHT}, nominal={FPS}fps, "
+        f"capture={INPUT_FPS}fps, live_timeline={LIVE_TIMELINE_FPS}fps"
+    )
     log(
         f"AI: enabled={AI_ENABLED} backend={AI_BACKEND} "
         f"NanoDet target={AI_MODEL_TARGET_SIZE} "
@@ -4136,10 +4500,22 @@ def main():
         )
         log("live pacing: -re disabled, mux buffering disabled")
         log(
-            "live timeline: wall-clock PTS (no drift)"
+            f"live timeline: wall-clock PTS, {RAWVIDEO_WALLCLOCK_RATE}Hz time base "
+            f"(effective push rate {LIVE_TIMELINE_FPS}fps)"
             if LIVE_WALLCLOCK_PTS
-            else "live timeline: frame-count PTS (may drift)"
+            else f"live timeline: monotonic frame-count PTS at {LIVE_TIMELINE_FPS}fps"
         )
+        requested_hls_fps = os.getenv("HLS_FPS")
+        if requested_hls_fps:
+            try:
+                if int(round(float(requested_hls_fps))) != HLS_FPS:
+                    log(
+                        f"WARNING: ignoring HLS_FPS={requested_hls_fps}; "
+                        f"actual submitted rate is {LIVE_TIMELINE_FPS}fps, "
+                        f"so HLS GOP rate is forced to {HLS_FPS}fps"
+                    )
+            except ValueError:
+                log(f"WARNING: invalid HLS_FPS={requested_hls_fps}; using {HLS_FPS}")
     else:
         log(
             f"frame queue: {live_queue_size} frames, "
@@ -4181,6 +4557,13 @@ def main():
         f"backend={AI_BACKEND}"
     )
     log(
+        f"AI filters: object_conf={AI_DETECTION_THRESHOLD:.2f}, "
+        f"person_conf={AI_PERSON_THRESHOLD:.2f}, "
+        f"person_min_h={AI_PERSON_MIN_HEIGHT}px, min_area={AI_PERSON_MIN_AREA}px, "
+        f"aspect={AI_PERSON_MIN_ASPECT:.2f}-{AI_PERSON_MAX_ASPECT:.2f}, "
+        f"temporal={AI_PERSON_CONFIRM_HITS}/{AI_PERSON_CONFIRM_WINDOW}"
+    )
+    log(
         f"event: pre={PRE_EVENT_SECONDS}s, "
         f"post={POST_EVENT_SECONDS}s, "
         f"max={MAX_EVENT_SECONDS}s"
@@ -4208,7 +4591,9 @@ def main():
     ai_worker = PersonAIWorker(WIDTH, HEIGHT) if AI_ENABLED else None
     system_metrics = ProcessMetrics()
     last_ai_sequence = 0
+    last_ai_submit_at = 0.0
     last_person_seen = 0.0
+    person_temporal_filter = PersonTemporalFilter()
 
     publisher = None
     hls_publisher = None
@@ -4227,7 +4612,8 @@ def main():
         if HLS_ENABLED:
             log(
                 f"hls: 1 RTSP session, queue={HLS_QUEUE_SIZE} frame(s), "
-                f"wall-clock PTS, {HLS_FPS}fps nominal, "
+                f"wall-clock PTS={LIVE_WALLCLOCK_PTS}, "
+                f"timebase={RAWVIDEO_INPUT_RATE}Hz, GOP rate={HLS_FPS}fps, "
                 f"segment={HLS_TIME:g}s x {HLS_LIST_SIZE}, "
                 f"encoder={HLS_H264_ENCODER}"
             )
@@ -4277,6 +4663,12 @@ def main():
     # down the live pipeline, so restart it with backoff instead.
     decoder = start_input_ffmpeg()
     encoder = start_output_ffmpeg(rolling_dir)
+    output_writer = OutputFrameWriter(encoder)
+    output_writer.start()
+    log(
+        f"output writer: async latest-frame queue=1, "
+        f"AI inference cap={AI_SUBMIT_FPS:.1f}fps"
+    )
     frame_clock = FrameClock()
     live_stats = LiveStats()
     output_restart_delay = RTSP_RECONNECT_DELAY
@@ -4290,13 +4682,16 @@ def main():
         nonlocal encoder, output_restart_delay
         log(f"output ffmpeg failed ({reason}); restarting in "
             f"{output_restart_delay:.1f}s")
-        stop_process(encoder, close_stdin=True, timeout=2.0)
+        # The writer thread may currently own stdin's BufferedWriter lock.
+        # Terminate the process first to unblock it; never close stdin here.
+        stop_process(encoder, close_stdin=False, timeout=2.0)
 
         if STOP_EVENT.wait(output_restart_delay):
             return False
 
         try:
             encoder = start_output_ffmpeg(rolling_dir)
+            output_writer.set_process(encoder)
             threading.Thread(
                 target=stderr_reader,
                 args=(encoder, "OUTPUT"),
@@ -4388,6 +4783,7 @@ def main():
     prev_prev_gray = None
     prev_gray = None
     current_boxes = []
+    current_person_boxes = []
     last_brightness = 0.0
 
     frame_index = 0
@@ -4419,16 +4815,22 @@ def main():
     last_stall_restart = 0.0
     total_frames = 0
     stat_stale = 0
-    output_broken = False
+    last_source_color_log = 0.0
     force_reconnect = False
-
     try:
         while not STOP_EVENT.is_set():
-            if encoder.poll() is not None or output_broken:
-                reason = "broken stdin" if output_broken else "process exited"
+            if (
+                encoder.poll() is not None
+                or output_writer.broken_event.is_set()
+                or output_writer.stalled()
+            ):
+                reason = (
+                    "broken/stalled stdin"
+                    if output_writer.broken_event.is_set() or output_writer.stalled()
+                    else "process exited"
+                )
                 if not restart_output_ffmpeg(reason):
                     break
-                output_broken = (encoder.poll() is not None)
                 continue
 
             # RTSP input may legitimately disappear temporarily. Reconnect
@@ -4479,6 +4881,8 @@ def main():
                 prev_gray = None
                 motion_confirm_count = 0
                 current_boxes = []
+                current_person_boxes = []
+                person_temporal_filter.tracks.clear()
 
                 if STOP_EVENT.wait(reconnect_delay):
                     break
@@ -4546,6 +4950,22 @@ def main():
             # encoder gets a flat zero-copy view of the same buffer.
             frame = frame_view
 
+            # Diagnose whether the decoded RTSP source itself occasionally
+            # becomes monochrome/near-blank. UDP and HLS share this source;
+            # if both look gray, this distinguishes upstream decode/camera
+            # output from downstream encoder/transport color handling.
+            color_now = time.monotonic()
+            if color_now - last_source_color_log >= 2.0:
+                source_chroma, source_luma_std = sampled_bgr_stats(frame_view)
+                color_note = " LOW_CHROMA" if source_chroma < 5.0 else ""
+                flat_note = " LOW_DETAIL" if source_luma_std < 4.0 else ""
+                log(
+                    f"source_color chroma_mean={source_chroma:.1f} "
+                    f"luma_std={source_luma_std:.1f}"
+                    f"{color_note}{flat_note}"
+                )
+                last_source_color_log = color_now
+
             # Decide FIRST whether this frame will be transmitted. With the
             # 24/24 config every frame is pushed; with a lower cap (e.g.
             # LIVE_OUTPUT_FPS=6 at INPUT_FPS=24) ~75% are dropped. Skipping
@@ -4573,27 +4993,59 @@ def main():
             now = time.time()
 
             # ----------------------------------------------------
-            # Continuous AI person detection.
+            # Continuous AI COCO object detection (person events remain person-only).
             # The worker owns a one-slot latest-frame queue; inference
             # never blocks the RTSP / UDP / HLS main loop.
             # ----------------------------------------------------
             new_ai_result = False
             if ai_worker is not None:
-                ai_worker.submit(frame_view)
+                ai_submit_now = time.monotonic()
+                if ai_submit_now - last_ai_submit_at >= AI_SUBMIT_INTERVAL:
+                    ai_worker.submit(frame_view)
+                    last_ai_submit_at = ai_submit_now
                 ai_state = ai_worker.snapshot()
                 if ai_state["sequence"] != last_ai_sequence:
                     last_ai_sequence = ai_state["sequence"]
                     new_ai_result = True
-                    current_boxes = list(ai_state["boxes"])
-                    if current_boxes:
+                    raw_boxes = list(ai_state["boxes"])
+                    person_candidates = []
+                    for item in raw_boxes:
+                        if len(item) <= 5 or item[5] != 0 or item[4] < AI_PERSON_THRESHOLD:
+                            continue
+                        x, y, w, h, score = item[:5]
+                        area = w * h
+                        aspect = w / max(1.0, float(h))
+                        if AI_PERSON_MIN_HEIGHT and h < AI_PERSON_MIN_HEIGHT:
+                            continue
+                        if AI_PERSON_MIN_AREA and area < AI_PERSON_MIN_AREA:
+                            continue
+                        if aspect < AI_PERSON_MIN_ASPECT or aspect > AI_PERSON_MAX_ASPECT:
+                            continue
+                        person_candidates.append(item)
+
+                    current_person_boxes = person_temporal_filter.update(person_candidates)
+                    # Hide unconfirmed person candidates from the overlay, but
+                    # retain other COCO classes at the stricter display threshold.
+                    non_person_boxes = [item for item in raw_boxes
+                                        if len(item) > 5 and item[5] != 0]
+                    current_boxes = non_person_boxes + current_person_boxes
+                    current_boxes.sort(key=lambda item: item[4], reverse=True)
+                    current_boxes = current_boxes[:AI_MAX_DETECTIONS]
+                    if current_person_boxes:
                         last_person_seen = time.monotonic()
                 else:
-                    # Keep the last valid boxes only while their result is
-                    # fresh; snapshot() already expires stale results.
-                    current_boxes = list(ai_state["boxes"])
-                confirmed_motion = bool(current_boxes)
+                    # Keep the last confirmed result only while it remains fresh.
+                    if ai_state["age"] <= AI_RESULT_TTL:
+                        current_person_boxes = [item for item in current_boxes
+                                                if len(item) > 5 and item[5] == 0]
+                    else:
+                        current_boxes = []
+                        current_person_boxes = []
+                        person_temporal_filter.tracks.clear()
+                confirmed_motion = bool(current_person_boxes)
             else:
                 current_boxes = []
+                current_person_boxes = []
                 confirmed_motion = False
 
             # Brightness remains a cheap cosmetic metric. No motion
@@ -4618,7 +5070,7 @@ def main():
             new_positive_ai_result = (
                 ai_worker is not None
                 and new_ai_result
-                and bool(ai_state["boxes"])
+                and bool(current_person_boxes)
                 and ai_state["age"] <= AI_RESULT_TTL
             )
             if confirmed_motion:
@@ -4629,7 +5081,7 @@ def main():
                         now - PRE_EVENT_SECONDS,
                     )
                     last_motion_time = now
-                    event_motion_count = len(current_boxes)
+                    event_motion_count = len(current_person_boxes)
 
                     event_id = event_manager.start_event(
                         event_start_time
@@ -4648,7 +5100,7 @@ def main():
                     last_motion_time = now
                     event_motion_count = max(
                         event_motion_count,
-                        len(current_boxes),
+                        len(current_person_boxes),
                     )
 
                     if event_id is not None:
@@ -4672,8 +5124,10 @@ def main():
                 draw_info(
                     frame,
                     brightness,
-                    len(current_boxes),
+                    current_boxes,
+                    len(current_person_boxes),
                     event_active,
+                    ai_state if ai_worker is not None else None,
                 )
                 if LIVE_CLOCK_OVERLAY:
                     draw_live_clock(
@@ -4687,7 +5141,7 @@ def main():
                     frame,
                     event_id,
                     brightness,
-                    len(current_boxes),
+                    len(current_person_boxes),
                 )
 
             # ----------------------------------------------------
@@ -4699,29 +5153,22 @@ def main():
             # frames, so detection sensitivity is unchanged.
             # ----------------------------------------------------
             if push_frame:
-                try:
-                    # ONE flat view shared by both consumers: the UDP
-                    # encoder and the HLS queue. Zero-copy end to end -
-                    # the annotated array stays alive until both have
-                    # written it (the next frame uses a fresh buffer).
-                    payload = memoryview(frame_view).cast("B")
-                    encoder.stdin.write(payload)
-                    # stdin is a BufferedWriter (bufsize=1MB). Without
-                    # this flush it can hold up to 4 full BGR frames
-                    # before handing anything to FFmpeg.
-                    encoder.stdin.flush()
+                # Snapshot once into immutable bytes before handing the frame
+                # to two independent writer threads. This removes any chance
+                # that a writable NumPy/raw buffer is changed while either
+                # FFmpeg process is consuming it. At 320x240 this copy is small
+                # (230,400 bytes/frame) and bounded by the output FPS.
+                payload = frame_view.tobytes(order="C")
+                if len(payload) != frame_size:
+                    log(
+                        f"drop malformed output frame: {len(payload)} bytes; "
+                        f"expected {frame_size}"
+                    )
+                else:
+                    output_writer.submit(payload)
                     stat_tx += 1
-
-                    # Non-blocking handoff. If the HLS writer is stuck on
-                    # a slow disk the queue just replaces its old frame;
-                    # nothing on this thread ever waits for HLS.
                     if hls_active:
                         hls_publisher.submit(payload)
-                except (BrokenPipeError, OSError, ValueError) as exc:
-                    # Do NOT exit the whole monitor. Mark the pipe broken;
-                    # the loop top restarts output ffmpeg with backoff.
-                    log(f"output ffmpeg pipe failed: {exc}")
-                    output_broken = True
 
             # ----------------------------------------------------
             # Event end decision. The manager will wait for the
@@ -4851,6 +5298,8 @@ def main():
                     f"{cgroup_mem_mb:.1f}MB"
                     if cgroup_mem_mb is not None else f"{rss_mb:.1f}MB"
                 )
+                ai_err = str(ai_state.get("error", "") or "").strip()
+                ai_err_text = f" ai_err={ai_err[:120]}" if ai_err else ""
                 log(
                     f"fps={stat_frames / elapsed:.2f} "
                     f"tx={stat_tx / elapsed:.2f} "
@@ -4860,6 +5309,7 @@ def main():
                     f"dropped={dropped} "
                     f"stale={stat_stale} "
                     f"hlsq={hls_publisher.take_dropped() if hls_active else 0} "
+                    f"udpq={output_writer.take_dropped()} "
                     f"lag_avg={avg_age:.0f}ms "
                     f"lag_max={stat_age_max:.0f}ms "
                     f"loop_avg={avg_loop:.0f}ms "
@@ -4868,8 +5318,9 @@ def main():
                     f"ai_fps={ai_fps:.2f} ai_ms={ai_ms:.1f} "
                     f"ai_qdrop={ai_state.get('queue_dropped', 0)} "
                     f"cpu={cpu_text} mem={mem_text} py_rss={rss_mb:.1f}MB gpu={gpu_text} "
-                    f"person={len(current_boxes)} "
+                    f"objects={len(current_boxes)} person={len(current_person_boxes)} "
                     f"event={event_active}"
+                    f"{ai_err_text}"
                 )
                 stat_frames = 0
                 stat_tx = 0
@@ -4935,7 +5386,10 @@ def main():
         except Exception:
             pass
 
-        stop_process(encoder, close_stdin=True, timeout=2.0)
+        try:
+            output_writer.close(terminate_process=True)
+        except Exception as exc:
+            log(f"output writer stop error: {type(exc).__name__}: {exc}")
 
         try:
             event_manager.close()
