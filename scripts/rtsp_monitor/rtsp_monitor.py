@@ -180,11 +180,28 @@ from urllib3.util.retry import Retry
 #   KEY=value
 #   KEY="value with spaces"
 #   KEY='value'
+#   KEY=value  # inline comment (outside quotes, preceded by whitespace)
+#   export KEY=value
 #   # a comment line
 #   (blank lines are ignored)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ENV_FILE_PATH = Path(os.getenv("ENV_FILE", str(SCRIPT_DIR / ".env")))
+
+
+def _strip_inline_comment(value: str) -> str:
+    """Strip an unquoted ' # comment' suffix from a .env value."""
+    in_quote = None
+    for idx, ch in enumerate(value):
+        if ch in ("'", '"'):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+        elif ch == "#" and in_quote is None:
+            if idx == 0 or value[idx - 1].isspace():
+                return value[:idx].rstrip()
+    return value
 
 
 def load_dotenv(path: Path) -> int:
@@ -213,7 +230,7 @@ def load_dotenv(path: Path) -> int:
 
         key, _, value = line.partition("=")
         key = key.strip()
-        value = value.strip()
+        value = _strip_inline_comment(value.strip())
 
         if not key:
             continue
@@ -248,20 +265,72 @@ else:
 
 def getenv_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
-    if raw is None:
+    if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def getenv_int(
+    name: str,
+    default: int,
+    minimum: Optional[int] = None,
+    maximum: Optional[int] = None,
+) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        value = default
+    else:
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            print(
+                f"warning: invalid integer for {name}={raw!r}; "
+                f"using default {default}",
+                flush=True,
+            )
+            value = default
+    if minimum is not None and value < minimum:
+        value = minimum
+    if maximum is not None and value > maximum:
+        value = maximum
+    return value
+
+
+def getenv_float(
+    name: str,
+    default: float,
+    minimum: Optional[float] = None,
+    maximum: Optional[float] = None,
+) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        value = default
+    else:
+        try:
+            value = float(raw.strip())
+        except ValueError:
+            print(
+                f"warning: invalid float for {name}={raw!r}; "
+                f"using default {default}",
+                flush=True,
+            )
+            value = default
+    if minimum is not None and value < minimum:
+        value = minimum
+    if maximum is not None and value > maximum:
+        value = maximum
+    return value
 
 
 RTSP_URL = os.getenv(
     "RTSP_URL",
     "rtsp://192.168.100.2:8554/cam0-outdoor-052c",
-)
+).strip()
 
 UDP_VIDEO_URL = os.getenv(
     "UDP_VIDEO_URL",
     "udp://192.168.192.233:8888?pkt_size=1316",
-)
+).strip()
 
 # Optional SECOND UDP target for a control viewer.
 #
@@ -275,11 +344,11 @@ UDP_VIDEO_URL_EXTRA = os.getenv("UDP_VIDEO_URL_EXTRA", "").strip()
 UDP_AUDIO_URL = os.getenv(
     "UDP_AUDIO_URL",
     "udp://192.168.192.233:8889?pkt_size=1024",
-)
+).strip()
 
-WIDTH = int(os.getenv("WIDTH", "320"))
-HEIGHT = int(os.getenv("HEIGHT", "240"))
-FPS = int(os.getenv("FPS", "24"))
+WIDTH = getenv_int("WIDTH", 320, minimum=16)
+HEIGHT = getenv_int("HEIGHT", 240, minimum=16)
+FPS = getenv_int("FPS", 24, minimum=1)
 
 # ------------------------------------------------------------------
 # Low-latency live streaming (default ON).
@@ -297,7 +366,7 @@ FPS = int(os.getenv("FPS", "24"))
 LOW_LATENCY = getenv_bool("LOW_LATENCY", True)
 
 # Pending frames in low-latency mode. 1 = true "latest frame only".
-LIVE_QUEUE_SIZE = max(1, int(os.getenv("LIVE_QUEUE_SIZE", "1")))
+LIVE_QUEUE_SIZE = getenv_int("LIVE_QUEUE_SIZE", 1, minimum=1)
 
 # Drop frames that are already stale when the main loop gets them.
 #
@@ -308,7 +377,7 @@ LIVE_QUEUE_SIZE = max(1, int(os.getenv("LIVE_QUEUE_SIZE", "1")))
 # that no longer matches reality. A frame older than this many milliseconds
 # is discarded: no overlay, no push, no HLS, no event state changes.
 # 0 disables the check. Default ~3 frame times at 25fps.
-MAX_FRAME_AGE_MS = float(os.getenv("MAX_FRAME_AGE_MS", "120"))
+MAX_FRAME_AGE_MS = getenv_float("MAX_FRAME_AGE_MS", 120.0, minimum=0.0)
 
 # Low-latency muxer options on the UDP tee branch. Set to 0 if an older
 # FFmpeg build rejects one of these child options.
@@ -362,6 +431,11 @@ def detect_sync_passthrough_args() -> list:
 SYNC_PASSTHROUGH_ARGS = (
     detect_sync_passthrough_args() if LIVE_VSYNC_PASSTHROUGH else []
 )
+SYNC_CFR_ARGS = (
+    ["-fps_mode", "cfr"]
+    if "-fps_mode" in SYNC_PASSTHROUGH_ARGS
+    else ["-vsync", "cfr"]
+)
 
 # Diagnostic overlay: stamp every pushed frame with the SENDER wall clock.
 # Compare the number shown on the receiver with a phone clock - that gap is
@@ -389,7 +463,7 @@ LIVE_CLOCK_OVERLAY = getenv_bool("LIVE_CLOCK_OVERLAY", True)
 # 24fps grid adds nothing except jitter-induced random skips. The
 # 5-second log line "tx=" shows the actual measured push rate.
 # ------------------------------------------------------------------
-LIVE_OUTPUT_FPS = float(os.getenv("LIVE_OUTPUT_FPS", "24"))
+LIVE_OUTPUT_FPS = getenv_float("LIVE_OUTPUT_FPS", 24.0, minimum=0.0)
 
 # ------------------------------------------------------------------
 # CAPTURE frame rate - the real fix for a live drift that GROWS over time.
@@ -421,24 +495,28 @@ LIVE_OUTPUT_FPS = float(os.getenv("LIVE_OUTPUT_FPS", "24"))
 # Motion detection then runs at INPUT_FPS; set DETECT_EVERY_N_FRAMES=1
 # to keep roughly the old detection frequency if sensitivity matters.
 # ------------------------------------------------------------------
-INPUT_FPS = int(os.getenv("INPUT_FPS", str(FPS)))
+INPUT_FPS = getenv_int("INPUT_FPS", FPS, minimum=1)
 
 # Upstream backlog probe + auto-recovery.
 # Healthy: read_exact() blocks for ~1000/INPUT_FPS ms waiting for the next
 # frame (pipe empty). Backlog: it returns instantly (pipe never empty).
-PIPE_INSTANT_MS = float(os.getenv("PIPE_INSTANT_MS", "5"))
-PIPE_BACKLOG_MS = float(os.getenv("PIPE_BACKLOG_MS", "8"))
+PIPE_INSTANT_MS = getenv_float("PIPE_INSTANT_MS", 5.0, minimum=0.0)
+PIPE_BACKLOG_MS = getenv_float("PIPE_BACKLOG_MS", 8.0, minimum=0.0)
 PIPE_BACKLOG_RESTART = getenv_bool("PIPE_BACKLOG_RESTART", True)
 
 # Queue size for the legacy no-drop mode only. Keep it small anyway:
 # 25 queued frames at 12 FPS is already ~2s of permanent backlog.
-FRAME_QUEUE_SIZE = int(os.getenv("FRAME_QUEUE_SIZE", "8"))
+FRAME_QUEUE_SIZE = getenv_int("FRAME_QUEUE_SIZE", 8, minimum=1)
 
 # RTSP reconnect behavior.
 # When the camera/server closes the RTSP connection, the input FFmpeg is
 # restarted automatically instead of terminating the whole monitor.
-RTSP_RECONNECT_DELAY = float(os.getenv("RTSP_RECONNECT_DELAY", "2.0"))
-RTSP_RECONNECT_MAX_DELAY = float(os.getenv("RTSP_RECONNECT_MAX_DELAY", "15.0"))
+RTSP_RECONNECT_DELAY = getenv_float("RTSP_RECONNECT_DELAY", 2.0, minimum=0.1)
+RTSP_RECONNECT_MAX_DELAY = getenv_float(
+    "RTSP_RECONNECT_MAX_DELAY",
+    15.0,
+    minimum=RTSP_RECONNECT_DELAY,
+)
 
 # Socket-level I/O timeout passed to FFmpeg's RTSP demuxer (microseconds).
 # Without this, if the upstream camera/server restarts without cleanly
@@ -483,8 +561,8 @@ INPUT_FLUSH_PACKETS = getenv_bool("INPUT_FLUSH_PACKETS", True)
 # Above the threshold an RTSP reconnect is forced: it flushes every
 # buffer upstream of Python and pulls the picture back to real time.
 INPUT_STALL_RESTART = getenv_bool("INPUT_STALL_RESTART", True)
-LOOP_STALL_RESTART_MS = float(os.getenv("LOOP_STALL_RESTART_MS", "3000"))
-LOOP_STALL_COOLDOWN_S = float(os.getenv("LOOP_STALL_COOLDOWN_S", "20"))
+LOOP_STALL_RESTART_MS = getenv_float("LOOP_STALL_RESTART_MS", 3000.0, minimum=100.0)
+LOOP_STALL_COOLDOWN_S = getenv_float("LOOP_STALL_COOLDOWN_S", 20.0, minimum=1.0)
 
 # Application-level watchdog, independent of FFmpeg's own timeout.
 # If no new frame bytes have been read from FFmpeg's stdout for this many
@@ -492,37 +570,39 @@ LOOP_STALL_COOLDOWN_S = float(os.getenv("LOOP_STALL_COOLDOWN_S", "20"))
 # process may still appear "alive" (this is the actual stall scenario
 # described above). Keep this a bit larger than RTSP_IO_TIMEOUT_US so the
 # FFmpeg-level timeout normally gets a chance to fire first.
-RTSP_STALL_TIMEOUT = float(os.getenv("RTSP_STALL_TIMEOUT", "20.0"))
+RTSP_STALL_TIMEOUT = getenv_float("RTSP_STALL_TIMEOUT", 20.0, minimum=0.0)
 
 # Put timeout for the legacy no-drop mode (LOW_LATENCY=0) only.
 # The low-latency reader never blocks on put().
-FRAME_QUEUE_PUT_TIMEOUT = float(os.getenv("FRAME_QUEUE_PUT_TIMEOUT", "0.5"))
+FRAME_QUEUE_PUT_TIMEOUT = getenv_float("FRAME_QUEUE_PUT_TIMEOUT", 0.5, minimum=0.05)
 
 # Motion processing is deliberately kept cheap enough for 25 FPS:
 # detection still runs every N frames, while overlay/brightness run every frame.
 
 # Detection resolution and frequency.
-DETECT_WIDTH = int(os.getenv("DETECT_WIDTH", "160"))
-DETECT_HEIGHT = int(os.getenv("DETECT_HEIGHT", "120"))
-DETECT_EVERY_N_FRAMES = int(os.getenv("DETECT_EVERY_N_FRAMES", "2"))
+DETECT_WIDTH = getenv_int("DETECT_WIDTH", 160, minimum=16)
+DETECT_HEIGHT = getenv_int("DETECT_HEIGHT", 120, minimum=16)
+DETECT_EVERY_N_FRAMES = getenv_int("DETECT_EVERY_N_FRAMES", 2, minimum=1)
 
-# 3-frame motion parameters at 160x120.
-MOTION_THRESHOLD = 22
-MIN_MOTION_AREA = 25
-MAX_MOTION_BOXES = 8
-MORPH_KERNEL_SIZE = 3
-DILATE_ITERATIONS = 1
-MOTION_CONFIRM_FRAMES = 2
-BOX_MERGE_PADDING = 7
+# 3-frame motion parameters at DETECT_WIDTH x DETECT_HEIGHT.
+MOTION_THRESHOLD = getenv_int("MOTION_THRESHOLD", 22, minimum=1, maximum=255)
+MIN_MOTION_AREA = getenv_int("MIN_MOTION_AREA", 25, minimum=1)
+MAX_MOTION_BOXES = getenv_int("MAX_MOTION_BOXES", 8, minimum=1)
+_raw_kernel = getenv_int("MORPH_KERNEL_SIZE", 3, minimum=1)
+MORPH_KERNEL_SIZE = _raw_kernel if _raw_kernel % 2 == 1 else _raw_kernel + 1
+DILATE_ITERATIONS = getenv_int("DILATE_ITERATIONS", 1, minimum=0)
+MOTION_CONFIRM_FRAMES = getenv_int("MOTION_CONFIRM_FRAMES", 2, minimum=1)
+BOX_MERGE_PADDING = getenv_int("BOX_MERGE_PADDING", 7, minimum=0)
 
 # Event timing.
-PRE_EVENT_SECONDS = 5.0
-POST_EVENT_SECONDS = 10.0
-MAX_EVENT_SECONDS = 120.0
+PRE_EVENT_SECONDS = getenv_float("PRE_EVENT_SECONDS", 5.0, minimum=0.0)
+POST_EVENT_SECONDS = getenv_float("POST_EVENT_SECONDS", 10.0, minimum=0.5)
+MAX_EVENT_SECONDS = getenv_float("MAX_EVENT_SECONDS", 120.0, minimum=5.0)
+EVENT_ENCODE_TIMEOUT = getenv_float("EVENT_ENCODE_TIMEOUT", 180.0, minimum=10.0)
 
 # Rolling MJPEG storage.
-SEGMENT_SECONDS = 1.0
-SEGMENT_COUNT = 20
+SEGMENT_SECONDS = getenv_float("SEGMENT_SECONDS", 1.0, minimum=0.5)
+SEGMENT_COUNT = getenv_int("SEGMENT_COUNT", 20, minimum=5)
 ROLLING_SEGMENT_DIR = os.getenv(
     "ROLLING_SEGMENT_DIR",
     "/dev/shm/rtsp_motion_segments",
@@ -553,39 +633,40 @@ EVENT_H264_ENCODER = os.getenv(
 EVENT_VIDEO_BITRATE = os.getenv(
     "EVENT_VIDEO_BITRATE",
     "550k",
-)
+).strip()
 EVENT_X264_PRESET = os.getenv(
     "EVENT_X264_PRESET",
-    "ultrafast",
-)
+    "superfast",
+).strip()
+# Offline event MP4 quality (libx264 only).
+# CRF avoids ABR bitrate starvation / macroblock collapse during violent
+# motion. Set EVENT_X264_CRF=0 to fall back to pure -b:v EVENT_VIDEO_BITRATE.
+EVENT_X264_CRF = getenv_int("EVENT_X264_CRF", 23, minimum=0, maximum=51)
+EVENT_VIDEO_MAXRATE = os.getenv("EVENT_VIDEO_MAXRATE", "800k").strip()
+EVENT_VIDEO_BUFSIZE = os.getenv("EVENT_VIDEO_BUFSIZE", "1600k").strip()
+# Empty by default: "-tune zerolatency" is for live streaming and degrades
+# offline MP4 quality (disables lookahead/AQ/B-frames/rc-lookahead).
+EVENT_X264_TUNE = os.getenv("EVENT_X264_TUNE", "").strip()
 
 # Telegram.
-# Prefer putting the real token / chat_id / socks into a .env file next to
-# this script. The defaults below are only for local testing convenience.
-TELEGRAM_BOT_TOKEN = os.getenv(
-    "TELEGRAM_BOT_TOKEN",
-    "1361867740:AAFkYzuv2XG8pUsUerOzrQVVNtBfBjn1Xlo",
-)
-TELEGRAM_CHAT_ID = os.getenv(
-    "TELEGRAM_CHAT_ID",
-    "-1002272541977",
-)
-TELEGRAM_SOCKS5 = os.getenv(
-    "TELEGRAM_SOCKS5",
-    "socks5h://guest:guest@192.168.100.3:7890",
-)
+# Put real credentials in the .env file next to this script (gitignored)
+# or export them as environment variables. Empty token/chat_id disables
+# Telegram notifications without affecting live streaming or CDN publishing.
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_SOCKS5 = os.getenv("TELEGRAM_SOCKS5", "").strip()
 
 
 # Snapshots and event MP4s share this queue. Give it a couple of extra
 # slots so a slow MP4 upload does not make the instant JPEG get dropped.
-TELEGRAM_QUEUE_SIZE = int(os.getenv("TELEGRAM_QUEUE_SIZE", "4"))
+TELEGRAM_QUEUE_SIZE = getenv_int("TELEGRAM_QUEUE_SIZE", 4, minimum=1)
 
 # SOCKS5 / Telegram network tuning (the main timeout source)
 # Connect timeout needs to be generous for slow/high-latency SOCKS proxies.
-TELEGRAM_CONNECT_TIMEOUT = float(os.getenv("TELEGRAM_CONNECT_TIMEOUT", "30"))
-TELEGRAM_READ_TIMEOUT = float(os.getenv("TELEGRAM_READ_TIMEOUT", "300"))
-TELEGRAM_MAX_RETRIES = int(os.getenv("TELEGRAM_MAX_RETRIES", "3"))
-TELEGRAM_RETRY_BACKOFF = float(os.getenv("TELEGRAM_RETRY_BACKOFF", "2.0"))
+TELEGRAM_CONNECT_TIMEOUT = getenv_float("TELEGRAM_CONNECT_TIMEOUT", 30.0, minimum=1.0)
+TELEGRAM_READ_TIMEOUT = getenv_float("TELEGRAM_READ_TIMEOUT", 300.0, minimum=5.0)
+TELEGRAM_MAX_RETRIES = getenv_int("TELEGRAM_MAX_RETRIES", 3, minimum=1)
+TELEGRAM_RETRY_BACKOFF = getenv_float("TELEGRAM_RETRY_BACKOFF", 2.0, minimum=0.1)
 
 # ------------------------------------------------------------------
 # Instant snapshot notifications.
@@ -597,8 +678,8 @@ TELEGRAM_RETRY_BACKOFF = float(os.getenv("TELEGRAM_RETRY_BACKOFF", "2.0"))
 #     format "23:00-07:00", crossing midnight is supported
 # ------------------------------------------------------------------
 SNAPSHOT_NOTIFY = getenv_bool("SNAPSHOT_NOTIFY", True)
-SNAPSHOT_JPEG_QUALITY = int(os.getenv("SNAPSHOT_JPEG_QUALITY", "85"))
-SNAPSHOT_MIN_INTERVAL = float(os.getenv("SNAPSHOT_MIN_INTERVAL", "30"))
+SNAPSHOT_JPEG_QUALITY = getenv_int("SNAPSHOT_JPEG_QUALITY", 85, minimum=1, maximum=100)
+SNAPSHOT_MIN_INTERVAL = getenv_float("SNAPSHOT_MIN_INTERVAL", 30.0, minimum=0.0)
 NOTIFY_QUIET_HOURS = os.getenv("NOTIFY_QUIET_HOURS", "").strip()
 
 
@@ -628,7 +709,7 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
 # Number of immutable event MP4s kept in events/. Old ones are pruned so
 # the origin directory cannot grow forever. 0 = keep everything.
-PUBLISH_KEEP_EVENTS = max(0, int(os.getenv("PUBLISH_KEEP_EVENTS", "20")))
+PUBLISH_KEEP_EVENTS = getenv_int("PUBLISH_KEEP_EVENTS", 20, minimum=0)
 PUBLISH_LATEST_JPG = getenv_bool("PUBLISH_LATEST_JPG", True)
 
 # ------------------------------------------------------------------
@@ -662,15 +743,15 @@ HLS_ENABLED = getenv_bool("HLS_ENABLED", True)
 # boundary on its own (verify_gop.py). Only the declared -framerate matters.
 # An explicit HLS_FPS in .env still overrides this.
 _hls_feed_fps = LIVE_OUTPUT_FPS if LIVE_OUTPUT_FPS > 0 else INPUT_FPS
-HLS_FPS = int(os.getenv("HLS_FPS", str(max(1, round(_hls_feed_fps)))))
-HLS_QUEUE_SIZE = max(1, int(os.getenv("HLS_QUEUE_SIZE", "1")))
+HLS_FPS = getenv_int("HLS_FPS", max(1, round(_hls_feed_fps)), minimum=1)
+HLS_QUEUE_SIZE = getenv_int("HLS_QUEUE_SIZE", 1, minimum=1)
 # HLS end-to-end latency is roughly (HLS_TIME x hls.js liveSyncDurationCount)
 # plus one segment still being encoded. 2s segments + count=3 used to mean
 # ~6-8s of playback delay. 1s segments + count=2 bring that down to ~2-3s
 # while still leaving one segment of safety against a missing/Cold edge
 # segment. Do NOT go below 1s with MPEG-TS: sub-second segments add heavy
 # per-segment TS/m3u8 overhead and some players cannot handle them.
-HLS_TIME = float(os.getenv("HLS_TIME", "1"))
+HLS_TIME = getenv_float("HLS_TIME", 1.0, minimum=0.5)
 # Number of segments kept in the live playlist AND on disk. FFmpeg's
 # delete_segments removes a .ts as soon as it falls out of this window, so
 # 5 x 2s = only ~10s of origin lifetime: a CDN edge or a player holding a
@@ -678,18 +759,22 @@ HLS_TIME = float(os.getenv("HLS_TIME", "1"))
 # the default is 30 x 1s = ~30s: still only a few MB, but it keeps the old
 # 30s safety window for CDN edge propagation. Raise further if your CDN has
 # slow edge propagation.
-HLS_LIST_SIZE = int(os.getenv("HLS_LIST_SIZE", "30"))
+HLS_LIST_SIZE = getenv_int("HLS_LIST_SIZE", 30, minimum=2)
 # Without split_by_time the HLS muxer waits for the next keyframe AFTER
 # hls_time before closing a segment, so a dropped/jittery frame can make a
 # "1s" segment 1.5-2s. With it, segments close on the time grid and the
 # playlist EXTINF stays equal to HLS_TIME (verified locally: 1.000000 each).
 # Set HLS_SPLIT_BY_TIME=0 if a very old FFmpeg build rejects the flag.
 HLS_SPLIT_BY_TIME = getenv_bool("HLS_SPLIT_BY_TIME", True)
-HLS_H264_ENCODER = os.getenv("HLS_H264_ENCODER", "libx264")
-HLS_VIDEO_BITRATE = os.getenv("HLS_VIDEO_BITRATE", "700k")
-HLS_X264_PRESET = os.getenv("HLS_X264_PRESET", "ultrafast")
-HLS_RESTART_DELAY = float(os.getenv("HLS_RESTART_DELAY", "2.0"))
-HLS_RESTART_MAX_DELAY = float(os.getenv("HLS_RESTART_MAX_DELAY", "30.0"))
+HLS_H264_ENCODER = os.getenv("HLS_H264_ENCODER", "libx264").strip()
+HLS_VIDEO_BITRATE = os.getenv("HLS_VIDEO_BITRATE", "700k").strip()
+HLS_X264_PRESET = os.getenv("HLS_X264_PRESET", "ultrafast").strip()
+HLS_RESTART_DELAY = getenv_float("HLS_RESTART_DELAY", 2.0, minimum=0.1)
+HLS_RESTART_MAX_DELAY = getenv_float(
+    "HLS_RESTART_MAX_DELAY",
+    30.0,
+    minimum=HLS_RESTART_DELAY,
+)
 
 DISPLAY = getenv_bool("DISPLAY", False)
 DEBUG = getenv_bool("DEBUG", True)
@@ -720,20 +805,61 @@ signal.signal(signal.SIGTERM, signal_handler)
 # Telegram (SOCKS5-optimised)
 # ============================================================
 
-def _mask_proxy_url(url: str) -> str:
-    """Hide credentials when logging a proxy URL."""
+def _mask_url_credentials(url: str) -> str:
+    """Hide username/password when logging a URL (RTSP, SOCKS5, HTTP)."""
     if not url:
         return ""
     try:
         p = urlparse(url)
         if p.username or p.password:
             netloc = p.hostname or ""
+            if ":" in netloc and not netloc.startswith("["):
+                netloc = f"[{netloc}]"
             if p.port:
                 netloc = f"{netloc}:{p.port}"
-            return f"{p.scheme}://***:***@{netloc}"
+            return p._replace(netloc=f"***:***@{netloc}").geturl()
         return url
     except Exception:
         return "***"
+
+
+def _mask_proxy_url(url: str) -> str:
+    """Hide credentials when logging a proxy URL."""
+    return _mask_url_credentials(url)
+
+
+def stop_process(
+    proc: Optional[subprocess.Popen],
+    close_stdin: bool = False,
+    close_stdout: bool = False,
+    timeout: float = 2.0,
+) -> None:
+    """Gracefully terminate a subprocess, falling back to kill."""
+    if proc is None:
+        return
+    if close_stdin and proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    if close_stdout and proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
 
 
 class TelegramClient:
@@ -744,14 +870,17 @@ class TelegramClient:
         self.session = requests.Session()
         self.session.trust_env = False  # never pick up system HTTP_PROXY
 
-        # Robust retry for transient network / proxy failures
+        # Only retry idempotent GETs at the urllib3 layer. POST uploads
+        # (sendVideo/sendPhoto) use their own retry loop that re-opens the
+        # file from byte 0 and honors STOP_EVENT. Retrying POSTs in urllib3
+        # risks sending an unrewound file stream and multiplying retry count.
         retry = Retry(
             total=TELEGRAM_MAX_RETRIES,
             connect=TELEGRAM_MAX_RETRIES,
             read=TELEGRAM_MAX_RETRIES,
             backoff_factor=TELEGRAM_RETRY_BACKOFF,
             status_forcelist=(429, 500, 502, 503, 504),
-            allowed_methods=frozenset(["GET", "POST"]),
+            allowed_methods=frozenset(["GET"]),
             raise_on_status=False,
         )
         adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
@@ -764,15 +893,21 @@ class TelegramClient:
                 "http": self.socks5_url,
                 "https": self.socks5_url,
             })
-            log(f"telegram socks5 configured: {_mask_proxy_url(self.socks5_url)}")
-        else:
-            log("warning: telegram socks5 is not configured")
+            log(f"telegram socks5 configured: {_mask_url_credentials(self.socks5_url)}")
+        elif self.enabled:
+            log("telegram socks5 not configured (direct connection)")
 
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
         self._timeout = (TELEGRAM_CONNECT_TIMEOUT, TELEGRAM_READ_TIMEOUT)
 
+    @property
+    def enabled(self) -> bool:
+        return bool(self.bot_token and self.chat_id)
+
     def check_socks_support(self) -> None:
         """Verify that requests can use SOCKS5 (needs PySocks)."""
+        if not self.enabled or not self.socks5_url:
+            return
         try:
             import socks  # noqa: F401
             version = getattr(socks, "__version__", "unknown")
@@ -788,6 +923,10 @@ class TelegramClient:
         Test SOCKS5 reachability to Telegram.
         Uses a short connect timeout first, then a full API call.
         """
+        if not self.enabled:
+            log("telegram notifications disabled (token or chat_id empty)")
+            return True
+
         if not self.socks5_url:
             log("telegram proxy test skipped (no socks configured)")
             return True
@@ -979,6 +1118,8 @@ class TelegramWorker:
         self.thread.start()
 
     def _submit(self, kind: str, path: str, caption: str) -> bool:
+        if not self.client.enabled:
+            return False
         try:
             self.jobs.put_nowait((kind, path, caption))
             return True
@@ -1116,6 +1257,9 @@ class SnapshotNotifier:
             except OSError as exc:
                 log(f"publish: latest.jpg failed: {exc}")
 
+        if not self.worker.client.enabled:
+            return
+
         fd, path = tempfile.mkstemp(
             prefix="rtsp_snap_",
             suffix=".jpg",
@@ -1210,6 +1354,28 @@ def cleanup_rolling_dir(path: Path) -> None:
             pass
 
 
+def cleanup_stale_event_dirs(event_root: Path) -> None:
+    """Remove orphaned event_* directories left behind by a prior crash."""
+    max_age = max(3600.0, MAX_EVENT_SECONDS * 4.0)
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(event_root.glob("event_*"))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        try:
+            if now - entry.stat().st_mtime > max_age:
+                shutil.rmtree(entry)
+                removed += 1
+        except OSError:
+            pass
+    if removed:
+        log(f"cleaned up {removed} stale event dir(s) in {event_root}")
+
+
 # ============================================================
 # CDN publishing: static files for nginx / CDN origin pull
 # ============================================================
@@ -1251,6 +1417,26 @@ def _atomic_copy_file(src: str, dst: Path) -> None:
     tmp = dst.with_name(dst.name + ".tmp")
     try:
         shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _atomic_link_or_copy(src: Path, dst: Path) -> None:
+    """Atomically expose an immutable file at dst via hardlink, or copy."""
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
     finally:
         try:
@@ -2071,7 +2257,8 @@ class MediaPublisher:
 
         _atomic_copy_file(mp4_path, unique)
         # Fixed alias: the "stream.mp4" URL. Served no-cache by nginx.
-        _atomic_copy_file(str(unique), self.root / "stream.mp4")
+        # Hardlink avoids a second full MP4 write on eMMC/SD (unique is immutable).
+        _atomic_link_or_copy(unique, self.root / "stream.mp4")
 
         duration = max(
             0.0,
@@ -2263,6 +2450,7 @@ class HlsPublisher:
         self.queue = queue.Queue(maxsize=HLS_QUEUE_SIZE)
         self.process = None
         self.thread = None
+        self._drop_lock = threading.Lock()
         self._dropped = 0
 
     def submit(self, payload: bytes) -> None:
@@ -2272,7 +2460,8 @@ class HlsPublisher:
         except queue.Full:
             try:
                 self.queue.get_nowait()
-                self._dropped += 1
+                with self._drop_lock:
+                    self._dropped += 1
             except queue.Empty:
                 pass
             try:
@@ -2281,9 +2470,10 @@ class HlsPublisher:
                 pass
 
     def take_dropped(self) -> int:
-        n = self._dropped
-        self._dropped = 0
-        return n
+        with self._drop_lock:
+            n = self._dropped
+            self._dropped = 0
+            return n
 
     def start(self) -> None:
         if not (HLS_ENABLED and PUBLISH_ENABLED):
@@ -2375,22 +2565,7 @@ class HlsPublisher:
     def _kill(self) -> None:
         proc = self.process
         self.process = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        except Exception:
-            pass
+        stop_process(proc, close_stdin=True, timeout=2.0)
 
     def close(self) -> None:
         self._kill()
@@ -2467,7 +2642,11 @@ def start_input_ffmpeg() -> subprocess.Popen:
     ]
 
     if DEBUG:
-        log("input ffmpeg: " + " ".join(command))
+        masked_cmd = [
+            _mask_url_credentials(arg) if arg == RTSP_URL else arg
+            for arg in command
+        ]
+        log("input ffmpeg: " + " ".join(masked_cmd))
 
     return subprocess.Popen(
         command,
@@ -2888,39 +3067,38 @@ def merge_boxes(boxes):
     if not boxes:
         return []
 
-    merged = []
+    merged = [(x, y, w, h) for x, y, w, h, _ in boxes]
+    p = BOX_MERGE_PADDING
 
-    for x, y, w, h, _ in boxes:
-        x2 = x + w
-        y2 = y + h
-        did_merge = False
-
-        for i, (ox, oy, ow, oh) in enumerate(merged):
-            ox2 = ox + ow
-            oy2 = oy + oh
-            p = BOX_MERGE_PADDING
-
-            if not (
-                x2 < ox - p or
-                x > ox2 + p or
-                y2 < oy - p or
-                y > oy2 + p
-            ):
-                nx1 = min(x, ox)
-                ny1 = min(y, oy)
-                nx2 = max(x2, ox2)
-                ny2 = max(y2, oy2)
-                merged[i] = (
-                    nx1,
-                    ny1,
-                    nx2 - nx1,
-                    ny2 - ny1,
-                )
-                did_merge = True
-                break
-
-        if not did_merge:
-            merged.append((x, y, w, h))
+    # Iterate until no pair overlaps/touches so bridging boxes (A-C-B) merge cleanly.
+    changed = True
+    while changed and len(merged) > 1:
+        changed = False
+        result = []
+        for x, y, w, h in merged:
+            x2 = x + w
+            y2 = y + h
+            did_merge = False
+            for i, (ox, oy, ow, oh) in enumerate(result):
+                ox2 = ox + ow
+                oy2 = oy + oh
+                if not (
+                    x2 < ox - p or
+                    x > ox2 + p or
+                    y2 < oy - p or
+                    y > oy2 + p
+                ):
+                    nx1 = min(x, ox)
+                    ny1 = min(y, oy)
+                    nx2 = max(x2, ox2)
+                    ny2 = max(y2, oy2)
+                    result[i] = (nx1, ny1, nx2 - nx1, ny2 - ny1)
+                    did_merge = True
+                    changed = True
+                    break
+            if not did_merge:
+                result.append((x, y, w, h))
+        merged = result
 
     return merged[:MAX_MOTION_BOXES]
 
@@ -2929,6 +3107,9 @@ def merge_boxes(boxes):
 # Drawing
 # ============================================================
 
+_OUTLINE_OFFSETS = ((-1, 0), (1, 0), (0, -1), (0, 1))
+
+
 def put_outlined_text(frame, text, origin, scale, color) -> None:
     """
     Draw text with a TRANSPARENT 1px outline (no background bar).
@@ -2936,18 +3117,16 @@ def put_outlined_text(frame, text, origin, scale, color) -> None:
     OpenCV 5 shifts the text baseline when `thickness` differs, so the
     usual "thick black + thin white" pair renders as two misaligned
     copies of the text. Every putText() here uses thickness=1 and the
-    outline is built from same-thickness copies at 1px offsets instead.
+    outline is built from same-thickness copies at 1px cardinal offsets
+    (5 calls/line instead of 9, ~44% less overlay CPU).
     """
     x, y = origin
     font = cv2.FONT_HERSHEY_SIMPLEX
-    for dx in (-1, 0, 1):
-        for dy in (-1, 0, 1):
-            if dx == 0 and dy == 0:
-                continue
-            cv2.putText(
-                frame, text, (x + dx, y + dy),
-                font, scale, (0, 0, 0), 1, cv2.LINE_AA,
-            )
+    for dx, dy in _OUTLINE_OFFSETS:
+        cv2.putText(
+            frame, text, (x + dx, y + dy),
+            font, scale, (0, 0, 0), 1, cv2.LINE_AA,
+        )
     cv2.putText(
         frame, text, origin,
         font, scale, color, 1, cv2.LINE_AA,
@@ -3119,11 +3298,11 @@ class EventSegmentManager:
 
             session.end_requested = True
             session.end_time = end_time
-            # Wait for the current 1-second segment to close.
+            # Wait for the current segment to roll/close cleanly.
             session.finalize_after = (
                 time.time()
                 + SEGMENT_SECONDS
-                + 0.25
+                + 0.60
             )
 
     def _list_stable_segments(self):
@@ -3135,6 +3314,7 @@ class EventSegmentManager:
             return items
 
         now = time.time()
+        all_segs = []
 
         for path in paths:
             try:
@@ -3142,16 +3322,32 @@ class EventSegmentManager:
             except OSError:
                 continue
 
-            # A segment newer than this is likely still being written.
-            if now - st.st_mtime < 0.15:
-                continue
-
             if st.st_size <= 0:
                 continue
 
-            items.append((st.st_mtime, path))
+            all_segs.append((st.st_mtime, path))
 
-        items.sort(key=lambda item: item[0])
+        if not all_segs:
+            return items
+
+        all_segs.sort(key=lambda item: item[0])
+        # The newest segment is normally the file FFmpeg is STILL writing.
+        # Copying it after only 0.15s of quietness can capture a truncated /
+        # half-flushed Matroska file ("File ended prematurely"), which later
+        # causes corrupt frames or duplicate out-of-order copies in concat.txt.
+        # Only allow copying the newest segment if it has been untouched for
+        # longer than a full segment period (e.g. input stalled or stopping).
+        newest_idx = len(all_segs) - 1
+        quiet_active_s = max(1.0, SEGMENT_SECONDS + 0.35)
+        for idx, (mtime, path) in enumerate(all_segs):
+            age = now - mtime
+            if idx == newest_idx:
+                if age < quiet_active_s:
+                    continue
+            elif age < 0.40:
+                continue
+            items.append((mtime, path))
+
         return items
 
     def _copy_segments_for_session(self, session: EventSession):
@@ -3167,11 +3363,11 @@ class EventSegmentManager:
                 continue
 
             try:
-                st = src.stat()
+                st_before = src.stat()
             except OSError:
                 continue
 
-            signature = (st.st_mtime_ns, st.st_size)
+            signature = (st_before.st_mtime_ns, st_before.st_size)
             source_key = src.name
 
             # A wrapped file name may be reused. Copy it again when its
@@ -3182,10 +3378,21 @@ class EventSegmentManager:
             dst = session.event_dir / (
                 f"part_{session.next_part:05d}.mkv"
             )
+            tmp = dst.with_name(dst.name + ".tmp")
 
             try:
-                shutil.copyfile(src, dst)
+                shutil.copyfile(src, tmp)
+                st_after = src.stat()
+                if (
+                    st_after.st_mtime_ns != st_before.st_mtime_ns
+                    or st_after.st_size != st_before.st_size
+                ):
+                    # Source was modified/overwritten mid-copy; discard and retry.
+                    _silent_remove(str(tmp))
+                    continue
+                os.replace(tmp, dst)
             except OSError:
+                _silent_remove(str(tmp))
                 # The rolling file may be replaced while copying. Retry later.
                 continue
 
@@ -3196,32 +3403,40 @@ class EventSegmentManager:
         ready = []
         now = time.time()
 
+        # Snapshot sessions that are ready to finalize without holding
+        # self.lock during segment file copies, so start_event() and
+        # request_finish() on the hot main loop never block on disk I/O.
         with self.lock:
-            for event_id, session in list(self.sessions.items()):
-                if not session.end_requested:
-                    continue
+            candidates = [
+                session
+                for session in self.sessions.values()
+                if session.end_requested
+            ]
 
-                # Capture any final closed rolling segment first.
-                self._copy_segments_for_session(session)
+        done_ids = []
+        for session in candidates:
+            # Capture any final closed rolling segment first.
+            self._copy_segments_for_session(session)
 
-                if now < session.finalize_after:
-                    continue
+            if now < session.finalize_after:
+                continue
 
-                try:
-                    files = sorted(
-                        session.event_dir.glob("part_*.mkv"),
-                        key=lambda p: p.name,
-                    )
-                except OSError:
-                    files = []
-
-                self.sessions.pop(event_id, None)
-                ready.append(
-                    (
-                        session,
-                        files,
-                    )
+            try:
+                files = sorted(
+                    session.event_dir.glob("part_*.mkv"),
+                    key=lambda p: p.name,
                 )
+            except OSError:
+                files = []
+
+            done_ids.append((session.event_id, files))
+
+        if done_ids:
+            with self.lock:
+                for event_id, files in done_ids:
+                    session = self.sessions.pop(event_id, None)
+                    if session is not None:
+                        ready.append((session, files))
 
         for session, files in ready:
             if self.callback is not None:
@@ -3239,11 +3454,14 @@ class EventSegmentManager:
                 self._copy_segments_for_session(session)
 
             self._finish_ready_sessions()
-            time.sleep(0.20)
+            STOP_EVENT.wait(0.20)
 
     def close(self):
-        # Manager is daemonized; main process shutdown will stop it.
-        pass
+        if self.thread is not None and self.thread.is_alive():
+            try:
+                self.thread.join(timeout=1.5)
+            except Exception:
+                pass
 
 
 def cleanup_event_dir(event_dir: Path) -> None:
@@ -3279,9 +3497,11 @@ def encode_event_mp4(
 
         with concat_file.open("w", encoding="ascii") as fp:
             for path in ordered:
-                fp.write(
-                    f"file '{path.as_posix()}'\n"
-                )
+                escaped = path.as_posix().replace("'", "'\\''")
+                fp.write(f"file '{escaped}'\n")
+
+        gop = max(1, FPS * 2)
+        keyint_min = max(1, FPS)
 
         command = [
             "ffmpeg",
@@ -3290,20 +3510,43 @@ def encode_event_mp4(
             "-loglevel", "warning",
             "-f", "concat",
             "-safe", "0",
+            "-fflags", "+genpts",
             "-i", str(concat_file),
             "-an",
+            # Explicitly convert full-range MJPEG (yuvj420p) to standard
+            # limited-range yuv420p so Telegram / browsers / mobile decoders
+            # do not misinterpret chroma range or fail on yuvj420p MP4s.
+            "-vf", "scale=in_range=full:out_range=tv,format=yuv420p",
+            "-color_range", "tv",
+            *SYNC_CFR_ARGS,
+            "-r", str(FPS),
             "-c:v", EVENT_H264_ENCODER,
-            "-pix_fmt", "yuv420p",
-            "-b:v", EVENT_VIDEO_BITRATE,
+            "-g", str(gop),
+            "-keyint_min", str(keyint_min),
+            "-sc_threshold", "0",
             "-movflags", "+faststart",
             "-y", output_path,
         ]
 
+        insert_at = command.index("-c:v") + 2
         if EVENT_H264_ENCODER == "libx264":
-            command[command.index("-c:v") + 2:command.index("-c:v") + 2] = [
+            x264_opts = [
                 "-preset", EVENT_X264_PRESET,
-                "-tune", "zerolatency",
+                "-profile:v", "main",
             ]
+            if EVENT_X264_TUNE:
+                x264_opts += ["-tune", EVENT_X264_TUNE]
+            if EVENT_X264_CRF > 0:
+                x264_opts += ["-crf", str(EVENT_X264_CRF)]
+                if EVENT_VIDEO_MAXRATE:
+                    x264_opts += ["-maxrate", EVENT_VIDEO_MAXRATE]
+                if EVENT_VIDEO_BUFSIZE:
+                    x264_opts += ["-bufsize", EVENT_VIDEO_BUFSIZE]
+            else:
+                x264_opts += ["-b:v", EVENT_VIDEO_BITRATE]
+            command[insert_at:insert_at] = x264_opts
+        else:
+            command[insert_at:insert_at] = ["-b:v", EVENT_VIDEO_BITRATE]
 
         if DEBUG:
             log("event ffmpeg: " + " ".join(command))
@@ -3314,27 +3557,48 @@ def encode_event_mp4(
             stderr=subprocess.PIPE,
         )
 
-        stderr = process.stderr.read() if process.stderr else b""
-        rc = process.wait()
+        try:
+            _, stderr = process.communicate(timeout=EVENT_ENCODE_TIMEOUT)
+            rc = process.returncode
+        except subprocess.TimeoutExpired:
+            log(
+                f"event ffmpeg timed out after {EVENT_ENCODE_TIMEOUT:.0f}s; "
+                f"killing encoder"
+            )
+            stop_process(process, timeout=2.0)
+            return False
+
+        stderr_text = (
+            stderr.decode("utf-8", errors="ignore").strip()
+            if stderr else ""
+        )
+        # Filter out the harmless swscaler yuvj420p deprecation notice, but
+        # log all other warnings (e.g. "File ended prematurely", corrupt
+        # packets, DTS errors) even when rc == 0 so corruption is never hidden.
+        important_warnings = [
+            line.strip()
+            for line in stderr_text.splitlines()
+            if line.strip() and "deprecated pixel format used" not in line
+        ]
 
         if rc == 0 and os.path.isfile(output_path):
             size = os.path.getsize(output_path)
             if size > 1000:
+                if important_warnings:
+                    log(
+                        "event ffmpeg warnings: "
+                        + " | ".join(important_warnings)[:1500]
+                    )
                 log(
                     f"event mp4 ready: "
                     f"{size / (1024 * 1024):.2f} MB"
                 )
                 return True
 
-        if stderr:
-            text = stderr.decode(
-                "utf-8",
-                errors="ignore",
-            ).strip()
-            if text:
-                log(
-                    f"event ffmpeg: {text[:1500]}"
-                )
+        if stderr_text:
+            log(
+                f"event ffmpeg: {stderr_text[:1500]}"
+            )
 
         return False
 
@@ -3447,7 +3711,8 @@ def main():
     )
     next_tx_at = 0.0
 
-    log("ARM64 RTSP motion monitor V2.1 starting (low-latency live)")
+    log("ARM64 RTSP motion monitor V2.2 starting (low-latency live)")
+    log(f"rtsp source: {_mask_url_credentials(RTSP_URL)} (transport={RTSP_TRANSPORT})")
     log(f"output: {WIDTH}x{HEIGHT}@{FPS} (capture {INPUT_FPS}fps)")
     if LOW_LATENCY:
         log(
@@ -3553,6 +3818,7 @@ def main():
     rolling_dir = ensure_dir(ROLLING_SEGMENT_DIR)
     event_root = ensure_dir(EVENT_SEGMENT_DIR)
     cleanup_rolling_dir(rolling_dir)
+    cleanup_stale_event_dirs(event_root)
 
     telegram = TelegramClient(
         TELEGRAM_BOT_TOKEN,
@@ -3591,24 +3857,15 @@ def main():
     output_restart_delay = RTSP_RECONNECT_DELAY
 
     def restart_output_ffmpeg(reason: str) -> bool:
-        """Replace a dead/stuck output ffmpeg. Returns False on stop."""
+        """
+        Replace a dead/stuck output ffmpeg.
+        Returns True to keep running (even on transient failure, caller
+        retries with backoff), or False only when STOP_EVENT is set.
+        """
         nonlocal encoder, output_restart_delay
         log(f"output ffmpeg failed ({reason}); restarting in "
             f"{output_restart_delay:.1f}s")
-        try:
-            if encoder.stdin:
-                try:
-                    encoder.stdin.close()
-                except Exception:
-                    pass
-            if encoder.poll() is None:
-                encoder.terminate()
-                try:
-                    encoder.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    encoder.kill()
-        except Exception:
-            pass
+        stop_process(encoder, close_stdin=True, timeout=2.0)
 
         if STOP_EVENT.wait(output_restart_delay):
             return False
@@ -3626,13 +3883,13 @@ def main():
         except Exception as exc:
             log(
                 f"output ffmpeg restart failed: "
-                f"{type(exc).__name__}: {exc}"
+                f"{type(exc).__name__}: {exc} (will retry)"
             )
             output_restart_delay = min(
                 output_restart_delay * 1.5,
                 RTSP_RECONNECT_MAX_DELAY,
             )
-            return False
+            return True
 
 
     def start_decoder_reader(current_decoder):
@@ -3738,6 +3995,7 @@ def main():
     total_frames = 0
     stat_stale = 0
     output_broken = False
+    force_reconnect = False
 
     try:
         while not STOP_EVENT.is_set():
@@ -3745,7 +4003,7 @@ def main():
                 reason = "broken stdin" if output_broken else "process exited"
                 if not restart_output_ffmpeg(reason):
                     break
-                output_broken = False
+                output_broken = (encoder.poll() is not None)
                 continue
 
             # RTSP input may legitimately disappear temporarily. Reconnect
@@ -3757,8 +4015,15 @@ def main():
             # "alive" (blocked in a blocking read()) forever, so neither of
             # the other two conditions would ever fire on their own.
             is_stalled = frame_clock.stalled(RTSP_STALL_TIMEOUT)
-            if decoder.poll() is not None or not reader_thread.is_alive() or is_stalled:
-                if is_stalled and decoder.poll() is None:
+            if (
+                force_reconnect
+                or decoder.poll() is not None
+                or not reader_thread.is_alive()
+                or is_stalled
+            ):
+                if force_reconnect:
+                    log("reconnecting RTSP input (forced backlog/stall flush)")
+                elif is_stalled and decoder.poll() is None:
                     log(
                         f"input ffmpeg produced no data for "
                         f"{RTSP_STALL_TIMEOUT:.0f}s (likely stalled after "
@@ -3766,22 +4031,31 @@ def main():
                     )
                 else:
                     log("input ffmpeg/reader stopped; reconnecting RTSP")
+                force_reconnect = False
 
                 reader_stop_event.set()
+                # Stop decoder FIRST so any blocking stdout.readinto() in
+                # reader_thread unblocks immediately via EOF instead of
+                # waiting out the full join timeout.
+                stop_process(decoder, timeout=2.0)
+
                 try:
                     reader_thread.join(timeout=1.0)
                 except Exception:
                     pass
 
-                try:
-                    if decoder.poll() is None:
-                        decoder.terminate()
-                        try:
-                            decoder.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            decoder.kill()
-                except Exception:
-                    pass
+                if decoder.stdout is not None:
+                    try:
+                        decoder.stdout.close()
+                    except Exception:
+                        pass
+
+                # Reset motion baseline so the first frames after reconnect
+                # are not diffed against a stale pre-disconnect scene.
+                prev_prev_gray = None
+                prev_gray = None
+                motion_confirm_count = 0
+                current_boxes = []
 
                 if STOP_EVENT.wait(reconnect_delay):
                     break
@@ -3820,8 +4094,6 @@ def main():
 
             loop_start = time.monotonic()
             frame_age_ms = (time.monotonic() - captured_at) * 1000.0
-            stat_age_sum += frame_age_ms
-            stat_age_max = max(stat_age_max, frame_age_ms)
 
             # Drop stale frames BEFORE any work. A frame that waited too
             # long is already old news: pushing it shows delayed video, and
@@ -3837,6 +4109,9 @@ def main():
                 prev_gray = None
                 motion_confirm_count = 0
                 continue
+
+            stat_age_sum += frame_age_ms
+            stat_age_max = max(stat_age_max, frame_age_ms)
 
             frame_view = np.frombuffer(
                 raw,
@@ -3927,9 +4202,7 @@ def main():
             # EVERY non-detect frame for a purely cosmetic number.
             # ----------------------------------------------------
             if frame_index % DETECT_EVERY_N_FRAMES == 0:
-                brightness = float(
-                    np.mean(gray_small)
-                )
+                brightness = float(cv2.mean(gray_small)[0])
                 last_brightness = brightness
             else:
                 brightness = last_brightness
@@ -4130,11 +4403,7 @@ def main():
                         f"main loop stalled {stat_loop_max:.0f}ms; "
                         f"forcing RTSP reconnect to flush upstream backlog"
                     )
-                    try:
-                        if decoder.poll() is None:
-                            decoder.terminate()
-                    except Exception:
-                        pass
+                    force_reconnect = True
 
                 # Upstream pipe backlog is invisible to age/lag/loop metrics.
                 # When read_exact() keeps returning instantly, the OS pipe is
@@ -4156,11 +4425,7 @@ def main():
                         f"instant reads={drain_pct:.0f}%); forcing RTSP "
                         f"reconnect to flush buffered frames"
                     )
-                    try:
-                        if decoder.poll() is None:
-                            decoder.terminate()
-                    except Exception:
-                        pass
+                    force_reconnect = True
 
                 log(
                     f"fps={stat_frames / elapsed:.2f} "
@@ -4226,6 +4491,8 @@ def main():
         except Exception:
             pass
 
+        stop_process(decoder, timeout=2.0)
+
         try:
             if reader_thread.is_alive():
                 reader_thread.join(timeout=1.0)
@@ -4238,29 +4505,10 @@ def main():
         except Exception:
             pass
 
-        try:
-            if decoder.poll() is None:
-                decoder.terminate()
-                try:
-                    decoder.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    decoder.kill()
-        except Exception:
-            pass
+        stop_process(encoder, close_stdin=True, timeout=2.0)
 
         try:
-            if encoder.stdin:
-                encoder.stdin.close()
-        except Exception:
-            pass
-
-        try:
-            if encoder.poll() is None:
-                encoder.terminate()
-                try:
-                    encoder.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    encoder.kill()
+            event_manager.close()
         except Exception:
             pass
 
@@ -4270,12 +4518,13 @@ def main():
             except Exception:
                 pass
 
-        deadline = time.monotonic() + 10.0
-        while (
-            not telegram_worker.jobs.empty()
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.2)
+        if telegram.enabled:
+            deadline = time.monotonic() + 10.0
+            while (
+                not telegram_worker.jobs.empty()
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.2)
 
         log(f"total frames: {total_frames}")
         log("exited")
