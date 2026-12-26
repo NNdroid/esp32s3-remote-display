@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-Low-CPU ARM64 RTSP motion monitor (low-latency live streaming).
+ARM64 RTSP monitor with continuous ncnn NanoDet person detection (low-latency live streaming).
 
 Live pipeline:
     RTSP -> FFmpeg -> raw BGR -> Python/OpenCV
@@ -144,6 +144,7 @@ All source/log strings are ASCII-safe.
 
 import io
 import os
+import re
 import gzip
 import json
 import time
@@ -153,6 +154,7 @@ import shutil
 import tempfile
 import threading
 import subprocess
+import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime
@@ -584,6 +586,27 @@ DETECT_WIDTH = getenv_int("DETECT_WIDTH", 160, minimum=16)
 DETECT_HEIGHT = getenv_int("DETECT_HEIGHT", 120, minimum=16)
 DETECT_EVERY_N_FRAMES = getenv_int("DETECT_EVERY_N_FRAMES", 2, minimum=1)
 
+
+# ============================================================
+# Continuous AI person detection (S905X3 / ncnn)
+# ============================================================
+AI_ENABLED = getenv_bool("AI_ENABLED", True)
+AI_BACKEND = os.getenv("AI_BACKEND", "compare").strip().lower()
+AI_MODEL_TARGET_SIZE = getenv_int("AI_MODEL_TARGET_SIZE", 320, minimum=32)
+AI_PERSON_THRESHOLD = getenv_float("AI_PERSON_THRESHOLD", 0.40, minimum=0.01, maximum=1.0)
+AI_NMS_THRESHOLD = getenv_float("AI_NMS_THRESHOLD", 0.30, minimum=0.01, maximum=1.0)
+AI_CPU_THREADS = getenv_int("AI_CPU_THREADS", 1, minimum=1)
+AI_BENCHMARK_WARMUP = getenv_int("AI_BENCHMARK_WARMUP", 3, minimum=1)
+AI_BENCHMARK_RUNS = getenv_int("AI_BENCHMARK_RUNS", 15, minimum=3)
+AI_RESULT_TTL = getenv_float("AI_RESULT_TTL", 2.0, minimum=0.1)
+AI_MAX_DETECTIONS = getenv_int("AI_MAX_DETECTIONS", 8, minimum=1)
+AI_VULKAN_ICD = os.getenv(
+    "AI_VULKAN_ICD",
+    "/usr/share/vulkan/icd.d/panfrost_icd.json",
+).strip()
+AI_VULKAN_EXPERIMENTAL = getenv_bool("AI_VULKAN_EXPERIMENTAL", True)
+AI_LOG_METRICS = getenv_bool("AI_LOG_METRICS", True)
+
 # 3-frame motion parameters at DETECT_WIDTH x DETECT_HEIGHT.
 MOTION_THRESHOLD = getenv_int("MOTION_THRESHOLD", 22, minimum=1, maximum=255)
 MIN_MOTION_AREA = getenv_int("MIN_MOTION_AREA", 25, minimum=1)
@@ -649,9 +672,8 @@ EVENT_VIDEO_BUFSIZE = os.getenv("EVENT_VIDEO_BUFSIZE", "1600k").strip()
 EVENT_X264_TUNE = os.getenv("EVENT_X264_TUNE", "").strip()
 
 # Telegram.
-# Put real credentials in the .env file next to this script (gitignored)
-# or export them as environment variables. Empty token/chat_id disables
-# Telegram notifications without affecting live streaming or CDN publishing.
+# Credentials are intentionally not embedded in this derivative; configure
+# them in .env or the service environment.
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 TELEGRAM_SOCKS5 = os.getenv("TELEGRAM_SOCKS5", "").strip()
@@ -1273,7 +1295,7 @@ class SnapshotNotifier:
             return
 
         caption = (
-            f"MOTION {wall_now.strftime('%Y-%m-%d %H:%M:%S')} "
+            f"PERSON {wall_now.strftime('%Y-%m-%d %H:%M:%S')} "
             f"event={event_id} boxes={box_count} "
             f"brightness={brightness:.0f}"
         )
@@ -2986,6 +3008,392 @@ def frame_reader_worker(
     log("Frame reader thread exiting")
 
 
+
+# ============================================================
+# AI runtime and resource metrics
+# ============================================================
+
+class ProcessMetrics:
+    """Low-overhead process/cgroup/GPU metrics; no psutil dependency."""
+
+    def __init__(self):
+        self.last_wall = time.monotonic()
+        self.last_proc = self._proc_cpu_ticks()
+        self.last_cgroup = self._cgroup_cpu_usec()
+        self.cpu_count = max(1, os.cpu_count() or 1)
+        self.gpu_load_paths = self._find_gpu_load_paths()
+
+    @staticmethod
+    def _proc_cpu_ticks():
+        try:
+            fields = Path("/proc/self/stat").read_text().split()
+            return int(fields[13]) + int(fields[14])
+        except Exception:
+            return None
+
+    @staticmethod
+    def _cgroup_cpu_usec():
+        for p in (Path("/sys/fs/cgroup/cpu.stat"),
+                  Path("/sys/fs/cgroup/cpu/cpuacct.usage")):
+            try:
+                raw = p.read_text()
+                if p.name == "cpu.stat":
+                    for line in raw.splitlines():
+                        k, _, v = line.partition(" ")
+                        if k == "usage_usec":
+                            return int(v)
+                else:
+                    return int(raw.strip()) / 1000.0
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _find_gpu_load_paths():
+        candidates = []
+        for pattern in (
+            "/sys/class/devfreq/*gpu*/load",
+            "/sys/class/devfreq/*mali*/load",
+            "/sys/devices/platform/*gpu*/utilization",
+        ):
+            candidates.extend(Path("/").glob(pattern.lstrip("/")))
+        return list(dict.fromkeys(candidates))
+
+    @staticmethod
+    def _rss_mb():
+        try:
+            for line in Path("/proc/self/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+        except Exception:
+            pass
+        return 0.0
+
+    @staticmethod
+    def _cgroup_memory_mb():
+        for p in (Path("/sys/fs/cgroup/memory.current"),
+                  Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+            try:
+                return int(p.read_text().strip()) / (1024.0 * 1024.0)
+            except Exception:
+                pass
+        return None
+
+    def sample(self):
+        now = time.monotonic()
+        elapsed = max(0.001, now - self.last_wall)
+        cpu_pct = None
+
+        cur_cgroup = self._cgroup_cpu_usec()
+        if cur_cgroup is not None and self.last_cgroup is not None:
+            # cgroup CPU time is aggregate for all processes in the service.
+            delta = max(0.0, cur_cgroup - self.last_cgroup)
+            cpu_pct = 100.0 * delta / (elapsed * 1_000_000.0)
+        else:
+            cur_proc = self._proc_cpu_ticks()
+            if cur_proc is not None and self.last_proc is not None:
+                ticks = os.sysconf("SC_CLK_TCK")
+                cpu_pct = 100.0 * ((cur_proc - self.last_proc) / ticks) / elapsed
+
+        self.last_wall = now
+        self.last_proc = self._proc_cpu_ticks()
+        self.last_cgroup = cur_cgroup
+
+        gpu_load = None
+        for path in self.gpu_load_paths:
+            try:
+                raw = path.read_text().strip()
+                match = re.search(r"\d+", raw)
+                if match:
+                    gpu_load = float(match.group(0))
+                    break
+            except Exception:
+                pass
+
+        return {
+            "cpu_pct": cpu_pct,
+            "rss_mb": self._rss_mb(),
+            "cgroup_mem_mb": self._cgroup_memory_mb(),
+            "gpu_load": gpu_load,
+        }
+
+
+class PersonAIWorker:
+    """
+    Latest-frame asynchronous NanoDet worker.
+    Runs official ncnn.model_zoo NanoDet on CPU/NEON and Vulkan, benchmarks
+    both backends at startup, then selects the lower median latency.
+    """
+
+    def __init__(self, width, height):
+        # Configure the Vulkan loader before importing/initializing ncnn.
+        if AI_VULKAN_EXPERIMENTAL:
+            os.environ.setdefault("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER", "1")
+        if AI_VULKAN_ICD and Path(AI_VULKAN_ICD).is_file():
+            os.environ.setdefault("VK_DRIVER_FILES", AI_VULKAN_ICD)
+        runtime_dir = os.getenv("XDG_RUNTIME_DIR", "")
+        if not runtime_dir or not Path(runtime_dir).is_dir():
+            uid = os.getuid() if hasattr(os, "getuid") else 0
+            runtime_dir = f"/tmp/runtime-ncnn-{uid}"
+            Path(runtime_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(runtime_dir, 0o700)
+            except OSError:
+                pass
+            os.environ["XDG_RUNTIME_DIR"] = runtime_dir
+
+        try:
+            import ncnn
+            from ncnn.model_zoo.nanodet import NanoDet
+        except Exception as exc:
+            raise RuntimeError(
+                "AI_ENABLED=1 but ncnn Python bindings/model_zoo are unavailable. "
+                "Build/install ncnn with NCNN_PYTHON=ON; Vulkan comparison also "
+                "requires NCNN_VULKAN=ON. Original motion-only mode is not used."
+            ) from exc
+
+        self.ncnn = ncnn
+        self.NanoDet = NanoDet
+        self.width = width
+        self.height = height
+        self.lock = threading.Lock()
+        self.queue = queue.Queue(maxsize=1)
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.models = {}
+        self.selected_backend = None
+        self.last_boxes = []
+        self.last_result_at = 0.0
+        self.last_infer_ms = 0.0
+        self.last_sequence = 0
+        self.infer_count = 0
+        self.infer_time_sum = 0.0
+        self.infer_time_max = 0.0
+        self.window_start = time.monotonic()
+        self.window_count = 0
+        self.queue_dropped = 0
+        self.last_error = ""
+
+        if AI_BACKEND not in ("compare", "neon", "vulkan"):
+            raise RuntimeError("AI_BACKEND must be compare, neon, or vulkan")
+
+        neon_supported = True
+        try:
+            neon_supported = bool(ncnn.cpu_support_arm_neon())
+        except Exception:
+            pass
+        log(f"[AI] ncnn loaded; ARM NEON={neon_supported}")
+
+        self._load_model("neon", use_gpu=False)
+
+        vulkan_count = 0
+        try:
+            vulkan_count = int(ncnn.get_gpu_count())
+        except Exception as exc:
+            log(f"[AI] ncnn Vulkan device query unavailable: {exc}")
+
+        if AI_BACKEND in ("compare", "vulkan") and vulkan_count > 0:
+            try:
+                self._load_model("vulkan", use_gpu=True)
+            except Exception as exc:
+                log(f"[AI] Vulkan model initialization failed: {type(exc).__name__}: {exc}")
+        elif AI_BACKEND in ("compare", "vulkan"):
+            log("[AI] ncnn reports no Vulkan device; Vulkan backend unavailable")
+
+        if AI_BACKEND == "neon":
+            self.selected_backend = "neon"
+        elif AI_BACKEND == "vulkan":
+            if "vulkan" not in self.models:
+                raise RuntimeError(
+                    "AI_BACKEND=vulkan requested but ncnn could not initialize PanVK"
+                )
+            self.selected_backend = "vulkan"
+        else:
+            self.selected_backend = self._benchmark_and_select()
+
+        log(f"[AI] selected backend={self.selected_backend}")
+        self.thread = threading.Thread(
+            target=self._run,
+            name="person-ai",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def _load_model(self, backend, use_gpu):
+        detector = self.NanoDet(
+            target_size=AI_MODEL_TARGET_SIZE,
+            prob_threshold=AI_PERSON_THRESHOLD,
+            nms_threshold=AI_NMS_THRESHOLD,
+            num_threads=AI_CPU_THREADS,
+            use_gpu=use_gpu,
+        )
+        self.models[backend] = detector
+        log(
+            f"[AI] NanoDet model loaded: backend={backend}, "
+            f"target={AI_MODEL_TARGET_SIZE}, threads={AI_CPU_THREADS}"
+        )
+
+    def _infer(self, backend, frame):
+        started = time.perf_counter()
+        objects = self.models[backend](frame)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        boxes = []
+        for obj in objects:
+            # COCO class 0 is person in the official ncnn NanoDet model zoo.
+            if int(obj.label) != 0 or float(obj.prob) < AI_PERSON_THRESHOLD:
+                continue
+            x = max(0, min(self.width - 1, int(round(float(obj.x)))))
+            y = max(0, min(self.height - 1, int(round(float(obj.y)))))
+            w = max(1, min(self.width - x, int(round(float(obj.w)))))
+            h = max(1, min(self.height - y, int(round(float(obj.h)))))
+            boxes.append((x, y, w, h, float(obj.prob)))
+        boxes.sort(key=lambda item: item[4], reverse=True)
+        return boxes[:AI_MAX_DETECTIONS], elapsed_ms
+
+    def _benchmark_and_select(self):
+        if "vulkan" not in self.models:
+            log("[AI] comparison: Vulkan unavailable; using NEON")
+            return "neon"
+
+        sample = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        timings = {}
+        for backend in ("neon", "vulkan"):
+            try:
+                for _ in range(AI_BENCHMARK_WARMUP):
+                    self._infer(backend, sample)
+                values = []
+                for _ in range(AI_BENCHMARK_RUNS):
+                    _, elapsed = self._infer(backend, sample)
+                    values.append(elapsed)
+                timings[backend] = {
+                    "median": statistics.median(values),
+                    "mean": statistics.fmean(values),
+                    "p95": sorted(values)[min(
+                        len(values) - 1,
+                        int(0.95 * (len(values) - 1))
+                    )],
+                }
+                log(
+                    f"[AI-BENCH] {backend}: "
+                    f"median={timings[backend]['median']:.2f}ms "
+                    f"mean={timings[backend]['mean']:.2f}ms "
+                    f"p95={timings[backend]['p95']:.2f}ms "
+                    f"fps={1000.0 / max(0.01, timings[backend]['mean']):.2f}"
+                )
+            except Exception as exc:
+                log(f"[AI-BENCH] {backend} failed: {type(exc).__name__}: {exc}")
+
+        if "neon" not in timings and "vulkan" not in timings:
+            raise RuntimeError("Both NanoDet inference backends failed")
+        if "vulkan" not in timings:
+            return "neon"
+        if "neon" not in timings:
+            return "vulkan"
+        return min(timings, key=lambda key: timings[key]["median"])
+
+    def submit(self, frame):
+        if self.stop_event.is_set():
+            return
+        # Own a stable frame copy; the caller reuses its FFmpeg byte buffer.
+        item = frame.copy()
+        try:
+            self.queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                pass
+            with self.lock:
+                self.queue_dropped += 1
+            try:
+                self.queue.put_nowait(item)
+            except queue.Full:
+                with self.lock:
+                    self.queue_dropped += 1
+
+    def snapshot(self):
+        with self.lock:
+            boxes = list(self.last_boxes)
+            age = (
+                time.monotonic() - self.last_result_at
+                if self.last_result_at else float("inf")
+            )
+            return {
+                "boxes": boxes if age <= AI_RESULT_TTL else [],
+                "age": age,
+                "infer_ms": self.last_infer_ms,
+                "sequence": self.last_sequence,
+                "backend": self.selected_backend,
+                "fps": self.window_count / max(
+                    0.001, time.monotonic() - self.window_start
+                ),
+                "queue_dropped": self.queue_dropped,
+                "error": self.last_error,
+            }
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            try:
+                frame = self.queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+
+            with self.lock:
+                backend = self.selected_backend
+            try:
+                boxes, elapsed_ms = self._infer(backend, frame)
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                log(f"[AI] {backend} inference failed: {message}")
+                # Runtime fallback is automatic if the selected PanVK path
+                # fails after startup. Keep the service alive on ARM NEON.
+                if backend == "vulkan" and "neon" in self.models:
+                    with self.lock:
+                        self.selected_backend = "neon"
+                    log("[AI] falling back to ARM NEON")
+                    try:
+                        boxes, elapsed_ms = self._infer("neon", frame)
+                    except Exception as cpu_exc:
+                        with self.lock:
+                            self.last_error = f"{type(cpu_exc).__name__}: {cpu_exc}"
+                        continue
+                else:
+                    with self.lock:
+                        self.last_error = message
+                    continue
+
+            with self.lock:
+                self.last_boxes = boxes
+                self.last_result_at = time.monotonic()
+                self.last_infer_ms = elapsed_ms
+                self.last_sequence += 1
+                self.infer_count += 1
+                self.window_count += 1
+                self.infer_time_sum += elapsed_ms
+                self.infer_time_max = max(self.infer_time_max, elapsed_ms)
+                self.last_error = ""
+
+            if time.monotonic() - self.window_start >= 5.0:
+                with self.lock:
+                    elapsed = max(0.001, time.monotonic() - self.window_start)
+                    ai_fps = self.window_count / elapsed
+                    avg_ms = self.infer_time_sum / max(1, self.window_count)
+                    max_ms = self.infer_time_max
+                    self.window_start = time.monotonic()
+                    self.window_count = 0
+                    self.infer_time_sum = 0.0
+                    self.infer_time_max = 0.0
+                log(
+                    f"[AI] backend={self.selected_backend} "
+                    f"fps={ai_fps:.2f} avg={avg_ms:.2f}ms max={max_ms:.2f}ms"
+                )
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=2.0)
+
+
 # ============================================================
 # Motion detection
 # ============================================================
@@ -3163,7 +3571,9 @@ def draw_boxes(frame, boxes) -> None:
     font_scale = max(0.35, round(WIDTH / 800.0, 2))
     box_thickness = max(1, int(WIDTH / 200.0))
 
-    for idx, (x, y, w, h) in enumerate(boxes, 1):
+    for idx, item in enumerate(boxes, 1):
+        x, y, w, h = item[:4]
+        score = float(item[4]) if len(item) > 4 else None
         x2 = x + w
         y2 = y + h
 
@@ -3177,7 +3587,7 @@ def draw_boxes(frame, boxes) -> None:
 
         cv2.putText(
             frame,
-            f"MOTION {idx}",
+            (f"PERSON {idx} {score:.2f}" if score is not None else f"PERSON {idx}"),
             (x, max(int(14 * font_scale / 0.4), y - 4)),
             cv2.FONT_HERSHEY_SIMPLEX,
             font_scale,
@@ -3193,7 +3603,7 @@ def draw_info(frame, brightness, box_count, event_active) -> None:
 
     text1 = f"Brightness: {brightness:.1f} ({percent:.1f}%)"
 
-    status = f"Motion: {box_count}"
+    status = f"Person: {box_count}"
     if event_active:
         status += " EVENT"
 
@@ -3666,10 +4076,10 @@ def process_finished_event(
                 )
 
         caption = (
-            "Motion event\n"
+            "Person detection event\n"
             f"Time: {start_text}\n"
             f"Duration: about {duration:.1f}s\n"
-            f"Motion regions: {motion_count}\n"
+            f"Person detections: {motion_count}\n"
             f"Video: {WIDTH}x{HEIGHT}@{FPS}"
         )
         if public_url:
@@ -3711,9 +4121,14 @@ def main():
     )
     next_tx_at = 0.0
 
-    log("ARM64 RTSP motion monitor V2.2 starting (low-latency live)")
+    log("ARM64 RTSP person-AI monitor starting (low-latency live)")
     log(f"rtsp source: {_mask_url_credentials(RTSP_URL)} (transport={RTSP_TRANSPORT})")
     log(f"output: {WIDTH}x{HEIGHT}@{FPS} (capture {INPUT_FPS}fps)")
+    log(
+        f"AI: enabled={AI_ENABLED} backend={AI_BACKEND} "
+        f"NanoDet target={AI_MODEL_TARGET_SIZE} "
+        f"person_threshold={AI_PERSON_THRESHOLD:.2f}"
+    )
     if LOW_LATENCY:
         log(
             f"frame queue: {live_queue_size} frame(s), "
@@ -3762,8 +4177,8 @@ def main():
             f"discarded. If pipe_wait stays near 0ms, set INPUT_FPS=12 in .env"
         )
     log(
-        f"motion: {DETECT_WIDTH}x{DETECT_HEIGHT}, "
-        f"every {DETECT_EVERY_N_FRAMES} frames"
+        f"AI input: {WIDTH}x{HEIGHT}, model target={AI_MODEL_TARGET_SIZE}, "
+        f"backend={AI_BACKEND}"
     )
     log(
         f"event: pre={PRE_EVENT_SECONDS}s, "
@@ -3786,6 +4201,14 @@ def main():
             f"{SNAPSHOT_MIN_INTERVAL:.0f}s, "
             f"quiet hours={NOTIFY_QUIET_HOURS or 'none'}"
         )
+
+    # Load and benchmark both inference backends before opening RTSP/FFmpeg
+    # processes. A missing ncnn runtime/model therefore fails cleanly without
+    # leaving stream subprocesses behind.
+    ai_worker = PersonAIWorker(WIDTH, HEIGHT) if AI_ENABLED else None
+    system_metrics = ProcessMetrics()
+    last_ai_sequence = 0
+    last_person_seen = 0.0
 
     publisher = None
     hls_publisher = None
@@ -3830,6 +4253,8 @@ def main():
         telegram.check_socks_support()
     except RuntimeError as exc:
         log(f"FATAL: {exc}")
+        if ai_worker is not None:
+            ai_worker.stop()
         return
 
     if not telegram.test_proxy():
@@ -4050,8 +4475,6 @@ def main():
                     except Exception:
                         pass
 
-                # Reset motion baseline so the first frames after reconnect
-                # are not diffed against a stale pre-disconnect scene.
                 prev_prev_gray = None
                 prev_gray = None
                 motion_confirm_count = 0
@@ -4150,67 +4573,54 @@ def main():
             now = time.time()
 
             # ----------------------------------------------------
-            # Motion detection every N frames on 160x120.
+            # Continuous AI person detection.
+            # The worker owns a one-slot latest-frame queue; inference
+            # never blocks the RTSP / UDP / HLS main loop.
             # ----------------------------------------------------
-            if frame_index % DETECT_EVERY_N_FRAMES == 0:
-                gray_small = cv2.cvtColor(
-                    frame_view,
-                    cv2.COLOR_BGR2GRAY,
-                )
+            new_ai_result = False
+            if ai_worker is not None:
+                ai_worker.submit(frame_view)
+                ai_state = ai_worker.snapshot()
+                if ai_state["sequence"] != last_ai_sequence:
+                    last_ai_sequence = ai_state["sequence"]
+                    new_ai_result = True
+                    current_boxes = list(ai_state["boxes"])
+                    if current_boxes:
+                        last_person_seen = time.monotonic()
+                else:
+                    # Keep the last valid boxes only while their result is
+                    # fresh; snapshot() already expires stale results.
+                    current_boxes = list(ai_state["boxes"])
+                confirmed_motion = bool(current_boxes)
+            else:
+                current_boxes = []
+                confirmed_motion = False
+
+            # Brightness remains a cheap cosmetic metric. No motion
+            # segmentation is performed in continuous-AI mode.
+            if frame_index % max(1, DETECT_EVERY_N_FRAMES) == 0:
+                gray_small = cv2.cvtColor(frame_view, cv2.COLOR_BGR2GRAY)
                 gray_small = cv2.resize(
                     gray_small,
                     (DETECT_WIDTH, DETECT_HEIGHT),
                     interpolation=cv2.INTER_AREA,
                 )
-                gray_small = cv2.GaussianBlur(
-                    gray_small,
-                    (3, 3),
-                    0,
-                )
-
-                if prev_prev_gray is not None and prev_gray is not None:
-                    raw_boxes = detect_motion(
-                        prev_prev_gray,
-                        prev_gray,
-                        gray_small,
-                    )
-                    current_boxes = merge_boxes(raw_boxes)
-                else:
-                    current_boxes = []
-
-                prev_prev_gray = prev_gray
-                prev_gray = gray_small
-
-                if current_boxes:
-                    motion_confirm_count += 1
-                else:
-                    motion_confirm_count = 0
-            else:
-                # No motion computation on intermediate frames.
-                # Keep the most recent detection result for stable overlays.
-                current_boxes = current_boxes
-
-            confirmed_motion = (
-                motion_confirm_count
-                >= MOTION_CONFIRM_FRAMES
-            )
-
-            # ----------------------------------------------------
-            # Brightness. Computed on detection frames from the
-            # 160x120 gray image and simply REUSED on the others:
-            # the old strided float mean allocated 3 temporaries on
-            # EVERY non-detect frame for a purely cosmetic number.
-            # ----------------------------------------------------
-            if frame_index % DETECT_EVERY_N_FRAMES == 0:
                 brightness = float(cv2.mean(gray_small)[0])
                 last_brightness = brightness
             else:
                 brightness = last_brightness
 
+
             # ----------------------------------------------------
             # Event state (does not need a writable frame).
             # ----------------------------------------------------
             event_started_now = False
+            new_positive_ai_result = (
+                ai_worker is not None
+                and new_ai_result
+                and bool(ai_state["boxes"])
+                and ai_state["age"] <= AI_RESULT_TTL
+            )
             if confirmed_motion:
                 if not event_active:
                     event_active = True
@@ -4231,10 +4641,10 @@ def main():
                         ] = event_motion_count
 
                     log(
-                        f"motion event start: id={event_id}"
+                        f"person event start: id={event_id}"
                     )
                     event_started_now = True
-                else:
+                elif new_positive_ai_result:
                     last_motion_time = now
                     event_motion_count = max(
                         event_motion_count,
@@ -4284,7 +4694,7 @@ def main():
             # One raw BGR write. FFmpeg performs the only MJPEG
             # encode and also writes the UDP live stream.
             #
-            # Push-rate cap: motion detection still runs at full FPS;
+            # Push-rate cap: AI inference runs asynchronously and independently;
             # only the copy / overlay / write are skipped on dropped
             # frames, so detection sensitivity is unchanged.
             # ----------------------------------------------------
@@ -4347,7 +4757,7 @@ def main():
                     end_time = now
 
                     log(
-                        f"motion event end: id={event_id}"
+                        f"person event end: id={event_id}"
                     )
 
                     if event_id is not None:
@@ -4427,6 +4837,20 @@ def main():
                     )
                     force_reconnect = True
 
+                ai_state = ai_worker.snapshot() if ai_worker is not None else {}
+                resource_state = system_metrics.sample()
+                ai_fps = float(ai_state.get("fps", 0.0))
+                ai_ms = float(ai_state.get("infer_ms", 0.0))
+                cpu_pct = resource_state.get("cpu_pct")
+                rss_mb = resource_state.get("rss_mb", 0.0)
+                cgroup_mem_mb = resource_state.get("cgroup_mem_mb")
+                gpu_load = resource_state.get("gpu_load")
+                cpu_text = f"{cpu_pct:.1f}%" if cpu_pct is not None else "n/a"
+                gpu_text = f"{gpu_load:.0f}%" if gpu_load is not None else "n/a"
+                mem_text = (
+                    f"{cgroup_mem_mb:.1f}MB"
+                    if cgroup_mem_mb is not None else f"{rss_mb:.1f}MB"
+                )
                 log(
                     f"fps={stat_frames / elapsed:.2f} "
                     f"tx={stat_tx / elapsed:.2f} "
@@ -4440,7 +4864,11 @@ def main():
                     f"lag_max={stat_age_max:.0f}ms "
                     f"loop_avg={avg_loop:.0f}ms "
                     f"loop_max={stat_loop_max:.0f}ms "
-                    f"motion={len(current_boxes)} "
+                    f"ai_backend={ai_state.get('backend', 'off')} "
+                    f"ai_fps={ai_fps:.2f} ai_ms={ai_ms:.1f} "
+                    f"ai_qdrop={ai_state.get('queue_dropped', 0)} "
+                    f"cpu={cpu_text} mem={mem_text} py_rss={rss_mb:.1f}MB gpu={gpu_text} "
+                    f"person={len(current_boxes)} "
                     f"event={event_active}"
                 )
                 stat_frames = 0
@@ -4464,6 +4892,8 @@ def main():
     finally:
         log("stopping")
         STOP_EVENT.set()
+        if ai_worker is not None:
+            ai_worker.stop()
 
         # Stop the independent HLS process first so it cannot leave a
         # "live" playlist pointing at a publisher that no longer exists.
